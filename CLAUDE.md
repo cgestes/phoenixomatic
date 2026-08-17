@@ -115,6 +115,18 @@ machine mode (`buildGateTable`), with the hidden-gate substitution folded in.
 The read stays live, so a source computed later in the sample still reports
 this sample's value. Now **0%** — inlined away entirely.
 
+### A muted filter cost full price
+
+Nothing outside the filter block reads it -- no trace, no bus source, only the
+mix at the end -- but the block ran regardless of `mute`, computing two `exp2`,
+a bilinear tangent and a `process()` per sample and discarding all of it. The
+machine *boots* with the filter muted (`model.cpp:326`), so an untouched
+phoenixomatic paid in full for a filter nobody could hear. Now guarded on
+`!mute && level > 0`, the same bargain the effect stages take.
+
+Look for this shape elsewhere: a `mute` flag that gates only the *sum* into the
+mix, rather than the work that produced the thing being summed.
+
 ### Skipping fully-dry stages is worth most of the boot patch
 
 `if (fx.mix <= 0.0f && !anyModActive(...)) return;` at the top of each stage is
@@ -165,4 +177,9 @@ DIRT at mix 1.0 and GRAIN at 0.5, everything else dry):
 | build | load |
 |---|---|
 | full engine | 146% |
-| `PHX_NO_EFFECTS=1` | (measuring) |
+| `PHX_NO_EFFECTS=1` | ~100% |
+| `+ PHX_NO_FILTER=1` | (measuring) |
+
+The filter row is the interesting one: the boot patch has the filter muted, so
+whatever that switch saves is exactly what the muted-filter waste above was
+costing, and the fix collects it without a switch.

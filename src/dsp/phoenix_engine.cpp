@@ -890,7 +890,16 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
     // The Benjolin runs its PWM through a resonant filter swept by the
     // rungler, and that is where its voice comes from. Cutoff and resonance
     // are both CV destinations, so the bank decides which each row drives.
-    {
+    // Muted, or with the fader down: nothing outside this block reads the
+    // filter -- not a trace, not a bus source, only the mix at the end -- so
+    // there is nothing to compute. Same bargain the effect stages already
+    // take: the resonant tail is lost on the way in and starts again from the
+    // noise seed on the way out, which reaches full amplitude in 95 ms.
+    //
+    // Worth naming because the machine boots with this filter muted, so until
+    // now every phoenixomatic that had never been touched was paying in full
+    // for a filter nobody could hear.
+    if (!model_.filter.mute && model_.filter.level > 0.0f) {
       const FilterState& f = model_.filter;
       if (params_due_) {
       float octaves = 0.0f;
@@ -940,7 +949,7 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
         default:           in = comp_out_; break;
       }
       float out_f = filter_.process(in);
-      if (!f.mute) stage[route(PhoenixModel::INST_FILTER)] += out_f * f.level * 0.5f;
+      stage[route(PhoenixModel::INST_FILTER)] += out_f * f.level * 0.5f;
     }
 
 #endif
