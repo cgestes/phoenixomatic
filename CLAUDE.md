@@ -146,6 +146,23 @@ blocks in `phoenix_engine.cpp` once they have answered the question.
 | 1 | one oscillator and the audio plumbing | 17% |
 | 2 | + OSC2, runglers, comparator, cross-mod bus | 40% |
 
-miniacid's `MINIACID_PERF_TEST_DISABLE_*` switches are a better shape than this
-ladder: orthogonal per-subsystem switches let you bisect instead of only
-stepping up. Worth adopting if this comes back.
+A ladder only steps up, so the orthogonal switches went in alongside it --
+`PHX_NO_EFFECTS`, `PHX_NO_FILTER`, `PHX_NO_DRUMS`, `PHX_NO_FUNC`, `PHX_NO_SEQ`
+in `audio_config.h`, after miniacid's `MINIACID_PERF_TEST_DISABLE_*`. Combine
+them freely to leave exactly one subsystem out:
+
+```sh
+arduino-cli compile --build-property compiler.cpp.extra_flags="-DPHX_NO_EFFECTS=1 -DPHX_NO_DRUMS=1"
+```
+
+The effect switches are one early return per stage, so the chain still walks
+and still sums the voices into the output -- the machine keeps making sound
+with the effects gone.
+
+Device loads at the boot patch (OSC1 + OSC2 audible, COMP and FILTER muted,
+DIRT at mix 1.0 and GRAIN at 0.5, everything else dry):
+
+| build | load |
+|---|---|
+| full engine | 146% |
+| `PHX_NO_EFFECTS=1` | (measuring) |

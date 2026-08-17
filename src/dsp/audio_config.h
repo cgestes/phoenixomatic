@@ -64,6 +64,31 @@ inline constexpr int atMaxRate(int samples_at_22050) {
 #define PHX_TEST_LEVEL 0
 #endif
 
+// The other half of the same temporary scaffolding, and the better half: one
+// switch per subsystem instead of a ladder, so a measurement can leave out
+// exactly one thing rather than only everything above a line. Borrowed from
+// miniacid's MINIACID_PERF_TEST_DISABLE_*, which got this right first.
+//
+//   arduino-cli compile --build-property compiler.cpp.extra_flags=-DPHX_NO_EFFECTS=1
+//
+// Combine them freely: -DPHX_NO_EFFECTS=1 -DPHX_NO_DRUMS=1 and so on. Delete
+// the lot once they have answered the question.
+#if !defined(PHX_NO_EFFECTS)
+#define PHX_NO_EFFECTS 0     // DIRT, FX, GLITCH, GRAIN, DELAY, SPACE
+#endif
+#if !defined(PHX_NO_FILTER)
+#define PHX_NO_FILTER 0
+#endif
+#if !defined(PHX_NO_DRUMS)
+#define PHX_NO_DRUMS 0
+#endif
+#if !defined(PHX_NO_FUNC)
+#define PHX_NO_FUNC 0        // the two envelope generators
+#endif
+#if !defined(PHX_NO_SEQ)
+#define PHX_NO_SEQ 0
+#endif
+
 // Interleaved stereo. The Cardputer's speaker is mono but its headphone jack
 // is not, and DELAY and SPACE are the only things on the machine that make the
 // channels differ. Named because the frames-versus-samples contract otherwise

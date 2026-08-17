@@ -324,6 +324,9 @@ void PhoenixEngine::tickDrums() {
 // still survives the delay.
 
 void PhoenixEngine::stageDirt(float* l, float* r) {
+#if PHX_NO_EFFECTS
+  (void)l; (void)r; return;
+#endif
   const DirtState& dt = model_.dirt;
   if (dt.mix <= 0.0f && !anyModActive(dt.mod, kDirtModRows, DIDEST_MIX)) return;
   if (params_due_) {
@@ -361,6 +364,9 @@ void PhoenixEngine::stageDirt(float* l, float* r) {
 }
 
 void PhoenixEngine::stageFx(float* l, float* r) {
+#if PHX_NO_EFFECTS
+  (void)l; (void)r; return;
+#endif
   const FxState& fx = model_.fx;
   // Nothing audible, nothing computed.
   //
@@ -408,6 +414,9 @@ void PhoenixEngine::stageFx(float* l, float* r) {
 }
 
 void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
+#if PHX_NO_EFFECTS
+  (void)l; (void)r; (void)written; return;
+#endif
   // One recorder, two readers, running whether or not either is switched on --
   // so turning one up replays audio that is already there rather than a second
   // of silence. GLITCH and GRAIN are one chain stage for the same reason they
@@ -511,6 +520,9 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
 }
 
 void PhoenixEngine::stageDelay(float* l, float* r) {
+#if PHX_NO_EFFECTS
+  (void)l; (void)r; return;
+#endif
   const DelayState& dl = model_.delay;
   if (dl.mix <= 0.0f && !anyModActive(dl.mod, kDelayModRows, DDEST_MIX)) return;
   const float mono = (*l + *r) * 0.5f;
@@ -551,6 +563,9 @@ void PhoenixEngine::stageDelay(float* l, float* r) {
 }
 
 void PhoenixEngine::stageSpace(float* l, float* r) {
+#if PHX_NO_EFFECTS
+  (void)l; (void)r; return;
+#endif
   const SpaceState& sp = model_.space;
   if (sp.mix <= 0.0f && !anyModActive(sp.mod, kSpaceModRows, SPDEST_MIX)) return;
   if (params_due_) {
@@ -632,7 +647,7 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
     // Every gate's period, before anything asks for one.
     measureGates();
 
-#if PHX_TEST_LEVEL != 2
+#if PHX_TEST_LEVEL != 2 && !PHX_NO_FUNC
     // --- function generators -----------------------------------------------
     // Before the bus is published, because everything downstream reads them
     // from it this sample rather than the last one.
@@ -699,7 +714,7 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
 
     publishBus();
 
-#if PHX_TEST_LEVEL != 2
+#if PHX_TEST_LEVEL != 2 && !PHX_NO_SEQ
     // --- sequencer CV ------------------------------------------------------
     for (int v = 0; v < 2; ++v) {
       const Seq& s = model_.seq[v];
@@ -870,6 +885,7 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
     }
 #endif
 
+#if !PHX_NO_FILTER
     // --- filter ------------------------------------------------------------
     // The Benjolin runs its PWM through a resonant filter swept by the
     // rungler, and that is where its voice comes from. Cutoff and resonance
@@ -927,12 +943,16 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
       if (!f.mute) stage[route(PhoenixModel::INST_FILTER)] += out_f * f.level * 0.5f;
     }
 
+#endif
+
+#if !PHX_NO_DRUMS
     // --- drums --------------------------------------------------------------
     for (int i = 0; i < kDrumVoices; ++i) {
       if (model_.drum[i].mute) continue;
       stage[route(PhoenixModel::INST_KIK + i)] +=
           drum_[i].process() * model_.drum[i].level * 0.8f;
     }
+#endif
 
     // --- LED holds, so single-sample pulses are visible ---------------------
     if (clk_hold_ > 0) --clk_hold_;
