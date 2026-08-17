@@ -5,6 +5,9 @@
 #include <M5Cardputer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <esp_heap_caps.h>
+#include <esp_timer.h>
+#include <new>
 
 // M5Cardputer exposes these HID values as global macros. The UI uses the same
 // names for its platform-neutral key enum, so release the macros after the
@@ -26,7 +29,15 @@ PhoenixModel g_model;
 PhoenixDisplay* g_ui = nullptr;
 PhoenixEngine* g_engine = nullptr;
 TaskHandle_t g_audio_task = nullptr;
-int16_t g_audio_buf[kBlockSize * kChannels];   // interleaved stereo
+// Three: one playing, one queued, one being written. Two is enough in theory
+// and leaves nothing for a late render.
+constexpr int kAudioBuffers = 3;
+
+// What the audio task is managing, so the console can say whether the engine
+// is keeping up rather than leaving it to the ear.
+volatile int64_t g_render_us = 0;
+volatile uint32_t g_block_count = 0;
+volatile uint32_t g_wait_count = 0;
 
 unsigned long g_last_ms = 0;
 
@@ -135,34 +146,103 @@ void pollKeyboard() {
 }
 
 // Audio runs on its own core so a slow panel repaint cannot stall the sound.
+// Three buffers in rotation, and the next one is rendered while the last is
+// still playing.
+//
+// This waited for the speaker to fall silent, then rendered, then queued --
+// so the DAC ran dry for however long a render takes, every single block.
+// At 256 frames that is a hole punched in the sound eighty-six times a
+// second, which is audible as a buzz over everything and is not something you
+// can mix your way out of. It also handed playRaw one buffer over and over,
+// and playRaw does not copy: it plays from the pointer you gave it, so the
+// next render was overwriting audio that had not been played yet.
 void audioTask(void*) {
+  static int16_t bufs[kAudioBuffers][kBlockSize * kChannels];
+  int slot = 0;
   for (;;) {
-    while (M5Cardputer.Speaker.isPlaying()) {
-      vTaskDelay(1 / portTICK_PERIOD_MS);
-    }
-    if (g_engine) {
-      g_engine->render(g_audio_buf, kBlockSize);
-      // playRaw counts samples, not frames, and the last flag is stereo.
-      M5Cardputer.Speaker.playRaw(g_audio_buf, kBlockSize * kChannels, kSampleRate,
-                                  kChannels == 2);
-    } else {
+    if (!g_engine) {
       vTaskDelay(5 / portTICK_PERIOD_MS);
+      continue;
     }
+    int64_t t0 = esp_timer_get_time();
+    g_engine->render(bufs[slot], kBlockSize);
+    g_render_us += esp_timer_get_time() - t0;
+
+    // playRaw counts samples, not frames, and the fourth argument is stereo.
+    // Channel 0 explicitly, so blocks play in the order they were made rather
+    // than on whichever voice happens to be free.
+    while (!M5Cardputer.Speaker.playRaw(bufs[slot], kBlockSize * kChannels,
+                                        kSampleRate, kChannels == 2, 1, 0,
+                                        false)) {
+      // Only when the queue is full, which is the one time waiting is right.
+      ++g_wait_count;
+      vTaskDelay(1);
+    }
+    slot = (slot + 1) % kAudioBuffers;
+    ++g_block_count;
   }
 }
 
 }  // namespace
 
+// Says what it managed before it stopped. Without this the device is silent
+// whether it booted or died, and silence is the one answer that tells you
+// nothing: setup() allocates a quarter of a megabyte in two goes, and on a
+// part with 320 KB of internal RAM either of them can come back empty.
+static void boot(const char* what) {
+  Serial.printf("[phx] %-22s heap %7u  largest %7u  psram %7u\n", what,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+  Serial.flush();
+}
+
 void setup() {
+  Serial.begin(115200);
+  // The host has to enumerate the CDC endpoint before anything sent to it is
+  // kept, so a line printed immediately is a line nobody ever sees.
+  for (int i = 0; i < 40 && !Serial; ++i) delay(50);
+  delay(200);
+  boot("start");
+
   auto cfg = M5.config();
   M5Cardputer.begin(cfg);
+  boot("M5Cardputer.begin");
 
   g_display.begin();
   g_display.clear(IGfxColor(0x0A0B0D));
+  boot("display");
 
   g_ui = new PhoenixDisplay(g_display, g_model);
-  g_engine = new PhoenixEngine(g_model, static_cast<float>(kSampleRate));
+  boot(g_ui ? "ui" : "ui FAILED");
 
+  // Big enough that where it lives matters. PSRAM first when the build has
+  // it, because 272 KB out of an internal heap this size is most of it.
+  void* mem = heap_caps_malloc(sizeof(PhoenixEngine), MALLOC_CAP_SPIRAM);
+  if (!mem) mem = heap_caps_malloc(sizeof(PhoenixEngine), MALLOC_CAP_INTERNAL);
+  Serial.printf("[phx] engine wants %u bytes, got %p\n",
+                (unsigned)sizeof(PhoenixEngine), mem);
+  Serial.flush();
+  if (!mem) {
+    Serial.println("[phx] no room for the engine -- stopping here");
+    Serial.flush();
+    return;
+  }
+  g_engine = new (mem) PhoenixEngine(g_model, static_cast<float>(kSampleRate));
+  boot("engine");
+
+  {
+    // Told once, here, rather than inferred from each playRaw: the rate and
+    // the channel count do not change, and a DMA chain sized for the block we
+    // actually produce is what stops the queue running dry between them.
+    auto sc = M5Cardputer.Speaker.config();
+    sc.sample_rate = kSampleRate;
+    sc.stereo = (kChannels == 2);
+    sc.dma_buf_len = kBlockSize;
+    sc.dma_buf_count = 8;
+    sc.task_priority = 3;      // above the render task, so it is never starved
+    M5Cardputer.Speaker.config(sc);
+  }
   M5Cardputer.Speaker.begin();
   M5Cardputer.Speaker.setVolume(160);
   xTaskCreatePinnedToCore(audioTask, "phx_audio", 8192, nullptr, 2,
@@ -171,7 +251,32 @@ void setup() {
   g_last_ms = millis();
 }
 
+// The one measurement that settles whether the sound is a plumbing problem or
+// a speed problem: how much of real time the render is taking. Over 100% and
+// no amount of buffering will help.
+static void reportLoad() {
+  static unsigned long last = 0;
+  unsigned long now = millis();
+  if (now - last < 1000) return;
+  last = now;
+  uint32_t blocks = g_block_count;
+  int64_t us = g_render_us;
+  g_block_count = 0;
+  g_render_us = 0;
+  uint32_t waits = g_wait_count;
+  g_wait_count = 0;
+  // A block is kBlockSize frames, so its real duration is that over the rate.
+  double made_s = static_cast<double>(blocks) * kBlockSize / kSampleRate;
+  double load = made_s > 0.0 ? (us / 1e6) / made_s * 100.0 : 0.0;
+  Serial.printf("[phx] %4u blocks/s (%.2fx real time)  render %5.1f%% of a core"
+                "  queue-full waits %4u  heap %6u\n",
+                (unsigned)blocks, made_s, load, (unsigned)waits,
+                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+  Serial.flush();
+}
+
 void loop() {
+  reportLoad();
   pollKeyboard();
 
   unsigned long now = millis();
