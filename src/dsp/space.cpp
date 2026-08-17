@@ -130,7 +130,9 @@ void Space::init(float sample_rate) {
   for (int i = 0; i < kLines; ++i) setLfo(&fdn_lfo_[i], fdn_hz[i], i * 0.21f);
   for (int i = 0; i < kDiffusers; ++i) setLfo(&diff_lfo_[i], diff_hz[i], i * 0.31f);
 
+#if !defined(PHX_EMBEDDED)
   mi_.init(sample_rate_);
+#endif
   layout();
   setSize(size_);
   setDecay(decay_);
@@ -224,14 +226,18 @@ void Space::reset() {
     shim_hp_[i] = 0.0f;
   }
   gate_env_ = 0.0f;
+#if !defined(PHX_EMBEDDED)
   mi_.reset();
+#endif
 }
 
 void Space::setMode(uint8_t mode) {
   uint8_t m = mode < SPACE_MODE_COUNT ? mode : 0;
   if (m == mode_) return;
   mode_ = m;
+#if !defined(PHX_EMBEDDED)
   mi_.setWhich(m == SPACE_MI_RINGS ? MiReverb::RINGS : MiReverb::CLOUDS);
+#endif
   setSize(size_);   // IRON wants much shorter lines than the others
   // The three machines share one block, so whatever is in it belongs to the
   // one that just stopped. Left alone it comes back as a burst of somebody
@@ -272,8 +278,12 @@ void Space::setSize(float v) {
   // The imported pair cannot scale their delay lengths -- those are template
   // parameters -- so SIZE reaches them as diffusion instead, which is the
   // nearest thing they expose to a sense of room.
+#if !defined(PHX_EMBEDDED)
   mi_.setDiffusion(size_);
+#endif
+#if !defined(PHX_EMBEDDED)
   mi_.setInputGain(1.0f);
+#endif
 
   // The output taps have to stay inside the elements they read from, which
   // shrank with SIZE. Clamped rather than scaled, so the near taps keep their
@@ -313,13 +323,17 @@ void Space::setDecay(float v) {
   // returns some energy of its own, so unity there arrives sooner. Measured to
   // give roughly the same range of tail lengths as the other two.
   cloud_fb_ = 0.25f + 0.735f * decay_;
+#if !defined(PHX_EMBEDDED)
   mi_.setDecay(decay_);
+#endif
 }
 
 void Space::setDamp(float v) {
   damp_ = clamp01(v);
   damp_coeff_ = dampCoeff(damp_);
+#if !defined(PHX_EMBEDDED)
   mi_.setDamp(damp_);
+#endif
 }
 void Space::setShimmerMix(int layer, float v) {
   if (layer < 0 || layer >= kShimmerCount) return;
@@ -406,8 +420,10 @@ void Space::process(float in, bool gate_open, float* left, float* right) {
   switch (mode_) {
     case SPACE_PLATE: processPlate(in, left, right); break;
     case SPACE_CLOUD: processCloud(in, left, right); break;
+#if !defined(PHX_EMBEDDED)
     case SPACE_MI_CLOUD:
     case SPACE_MI_RINGS: mi_.process(in, left, right); break;
+#endif
     default: processFdn(in, gate_open, left, right); break;
   }
   *left *= gate_env_;

@@ -24,6 +24,10 @@
 
 #include <cstdint>
 
+#include "../core/model.h"
+
+#if !defined(PHX_EMBEDDED)
+
 // stmlib picks portable C over Cortex-M assembly when TEST is defined -- that
 // is its own convention for building off-target, and this is off-target
 // everywhere except the Cardputer, which is not a Cortex-M either. Defined
@@ -79,3 +83,5 @@ class MiReverb {
   uint8_t which_ = CLOUDS;
   float sample_rate_ = 22050.0f;
 };
+
+#endif  // !PHX_EMBEDDED

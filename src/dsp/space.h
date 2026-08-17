@@ -45,7 +45,9 @@
 // these and they include the model rather than the DSP.
 #include "../core/model.h"
 #include "audio_config.h"
+#if !defined(PHX_EMBEDDED)
 #include "mi_reverb.h"
+#endif
 #include "daisy_bits.h"
 
 class Space {
@@ -115,7 +117,9 @@ class Space {
 
   void layout();
   void processFdn(float in, bool gate_open, float* left, float* right);
+#if !defined(PHX_EMBEDDED)
   MiReverb mi_;
+#endif
   void processPlate(float in, float* left, float* right);
   void processCloud(float in, float* left, float* right);
 

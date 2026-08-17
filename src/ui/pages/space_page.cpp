@@ -399,8 +399,10 @@ class SpacePage : public IPage {
       case SPACE_IRON:    return "short, driven, gated by the machine";
       case SPACE_PLATE:   return "a plate: one loop, folded, and moving";
       case SPACE_CLOUD:   return "eight diffusions \x88 a wash, not a room";
+#if !defined(PHX_EMBEDDED)
       case SPACE_MI_CLOUD: return "the Clouds reverb, as it is";
       case SPACE_MI_RINGS: return "the Rings reverb, as it is";
+#endif
       default:            return "diffused and damped \x88 a plain room";
     }
   }

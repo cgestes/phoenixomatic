@@ -837,8 +837,16 @@ enum SpaceMode : uint8_t {
   SPACE_CLOUD,    // one long allpass loop, diffused eight times
   // The two below are not ours. They are Emilie Gillet's, vendored unmodified
   // under third_party/mi and reached through src/dsp/mi_reverb.h.
+  //
+  // Desktop and web only. They keep their tails as packed words rather than
+  // floats, so they cannot share the block the three above share -- 64 KB of
+  // their own, on a device whose whole internal RAM is 320. Leaving them out
+  // also takes the vendored include path with them, which the Arduino build
+  // had no way to supply.
+#if !defined(PHX_EMBEDDED)
   SPACE_MI_CLOUD,
   SPACE_MI_RINGS,
+#endif
   SPACE_MODE_COUNT
 };
 

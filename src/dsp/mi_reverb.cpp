@@ -1,3 +1,7 @@
+#include "../core/model.h"
+
+#if !defined(PHX_EMBEDDED)
+
 #include "mi_reverb.h"
 
 #include "dsp_math.h"
@@ -110,3 +114,5 @@ void MiReverb::process(float in, float* left, float* right) {
   *left = clamp1(f.l);
   *right = clamp1(f.r);
 }
+
+#endif  // !PHX_EMBEDDED
