@@ -110,7 +110,13 @@ float OscVoice::process(const ModInput* mods, int count) {
   if (exp_octaves > 8.0f) exp_octaves = 8.0f;
   if (exp_octaves < -8.0f) exp_octaves = -8.0f;
 
-  float hz = base_hz_ * std::exp2(exp_octaves) + base_hz_ * lin;
+  // fastExp2, not exp2f: 54 cycles against 674 on the device, measured, which
+  // is 5.7% of a whole sample's budget recovered per oscillator. It is also
+  // what made a single modulation row cost 606 cycles while the six after it
+  // cost 47 each -- the first row moves the exponent off zero and the library
+  // call leaves its fast path. Whole octaves stay bit-exact, so an unmodulated
+  // patch is tuned identically; the worst error anywhere is 0.26 cents.
+  float hz = base_hz_ * fastExp2(exp_octaves) + base_hz_ * lin;
   // Linear FM without through-zero folds at the rail; through-zero keeps going
   // and runs the wave backwards, which is the whole difference between them.
   if (!through_zero && hz < 0.0f) hz = 0.0f;

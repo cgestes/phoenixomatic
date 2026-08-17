@@ -1,0 +1,68 @@
+# phoenixocore, M5Stack Cardputer ADV (ESP32-S3, 240 MHz, no PSRAM), 22050 Hz
+# One sample is 10884 cycles. %budget is what each unit takes of that.
+# Merged from consecutive runs; every figure reproduced to three digits.
+unit                            ns/samp     cycles   %budget
+prim/sinf                         448.2        108      0.99
+prim/cosf                         527.6        127      1.16
+prim/exp2f                       2806.4        674      6.19
+prim/expf                        1013.6        243      2.23
+prim/logf                        1017.5        244      2.24
+prim/powf                        2768.3        664      6.10
+prim/tanf                        1030.4        247      2.27
+prim/tanhf                       1536.9        369      3.39
+prim/sqrtf                        331.0         79      0.73
+prim/floorf                       196.8         47      0.43
+prim/fmodf                        226.2         54      0.50
+prim/divide                       255.5         61      0.56
+prim/multiply                      12.7          3      0.03
+prim/fastTanh                     385.2         92      0.85
+osc/SIN                          2302.8        553      5.08
+osc/TRI                          1558.5        374      3.44
+osc/SAW                          1550.1        372      3.42
+osc/SQR                          1554.5        373      3.43
+osc/SIN+7mods                    6009.4       1442     13.25
+osc/SIN+1mod                     4841.7       1162     10.68
+chaos/SLOTH                      1061.9        255      2.34
+chaos/LORENZ                      716.2        172      1.58
+chaos/ROSSLER                     992.8        238      2.19
+chaos/RND                        1274.6        306      2.81
+chaos/RUNGLER                       4.5          1      0.01
+chaos/CLOCKED                     437.7        105      0.97
+func/CYCLE                       2527.9        607      5.57
+func/AR-idle                      138.3         33      0.30
+filter/SVF                       1095.5        263      2.42
+filter/ACID                      1589.4        381      3.50
+filter/VOWEL                     1363.5        327      3.01
+filter/COMB                      6907.1       1658     15.23
+filter/1-BIT                     1193.6        286      2.63
+filter/SCREAM                    1538.8        369      3.39
+filter/MORPH                     1124.5        270      2.48
+filter/setCutoff                 2554.9        613      5.63
+dirt/SOFT                         985.5        237      2.17
+dirt/SAVAGE                      1463.3        351      3.23
+dirt/BRUTAL                      1262.1        303      2.78
+dirt/ANNIHIL                     3271.6        785      7.21
+fx/PHASER                        1967.1        472      4.34
+fx/FLANGER                       2742.2        658      6.05
+fx/CHORUS                        5080.2       1219     11.20
+fx/ENSEMBL                      11028.8       2647     24.32
+looper/write                      165.6         40      0.37
+looper/glitch                    1018.7        244      2.25
+looper/grain d=0                 1404.4        337      3.10
+looper/grain d=.5                4913.7       1179     10.83
+looper/grain d=1                 7730.4       1855     17.05
+delay/4 taps                     3569.8        857      7.87
+space/ROOM                      10447.8       2507     23.04
+space/SHIMMER                   10469.0       2513     23.08
+space/IRON                       4494.1       1079      9.91
+space/PLATE                     17145.6       4115     37.81
+space/CLOUD                      9104.6       2185     20.08
+drum/KIK                         4854.2       1165     10.70
+drum/SNR                         1733.4        416      3.82
+drum/HH                           954.8        229      2.11
+drum/OH                           954.9        229      2.11
+engine/boot patch               43275.6      10386     95.42
+engine/comp+filter live         58808.6      14114    129.67
+engine/all stages wet          249638.6      59913    550.45
+prim/fastExp2                     226.2         54      0.50
+prim/exp2f(0)                     439.9        106      0.97

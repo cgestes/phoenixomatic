@@ -34,6 +34,41 @@ inline constexpr float kSqrt2 = 1.41421356f;
 // three is exactly where this reaches one. Clamping anywhere past it lets a
 // saturator return more than unity, which is the one thing a saturator must
 // never do -- measured, a bound of 4.97 overshot to 1.031.
+// Two to the power of x, near enough, without the library call.
+//
+// exp2f is 674 cycles on the ESP32-S3 -- measured, not guessed -- which is 6.2%
+// of a whole sample's budget at 22050 Hz. Every oscillator calls it once a
+// sample to turn octaves into hertz, and it is the reason a modulation row on
+// an oscillator costs 606 cycles while the six rows after it cost 47 each: the
+// first row moves the exponent off zero, and exp2f leaves its fast path.
+//
+// Split into the integer and fractional parts of x. The integer part is free --
+// it is the float's own exponent field, so it goes in by addition. The
+// fraction needs 2^f on [0,1), which is what the cubic does. Measured against
+// the real thing over twenty-four octaves, its worst relative error is 1.5e-4,
+// which is 0.26 cents of pitch -- about a twentieth of what an ear can pick
+// out, in exchange for roughly thirty times less work. Whole octaves come back
+// bit-exact, checked from -8 to +8, so a patch with nothing modulating it is
+// tuned identically to before.
+inline float fastExp2(float x) {
+  // Outside this the answer does not fit in a float anyway, and the exponent
+  // arithmetic below would wrap into a wrong number rather than an infinity.
+  if (x < -126.0f) return 0.0f;
+  if (x > 126.0f) return 3.4028235e38f;
+  // Truncation rounds toward zero, so a negative x needs one taken off to
+  // become a true floor -- without it every negative octave lands an octave
+  // high, which is the kind of bug that only shows up below the base note.
+  int e = static_cast<int>(x);
+  if (x < 0.0f && static_cast<float>(e) != x) --e;
+  float f = x - static_cast<float>(e);
+  float p = 1.0f +
+            f * (0.6960656421638072f +
+                 f * (0.2244943362527310f + f * 0.0794154583653140f));
+  union { float f; int32_t i; } u;
+  u.i = static_cast<int32_t>(e + 127) << 23;
+  return p * u.f;
+}
+
 inline float fastTanh(float x) {
   if (x < -3.0f) return -1.0f;
   if (x > 3.0f) return 1.0f;

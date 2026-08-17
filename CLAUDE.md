@@ -69,6 +69,64 @@ This has now cost three separate investigations:
 
 When a measurement comes back as *exactly* zero difference, suspect the test.
 
+## What the device costs, measured
+
+`bench_results/device.txt` is the table; `src/bench/` is how it is made. One
+sample at 22050 Hz on a 240 MHz core is **10884 cycles**, and that is the whole
+budget. The headline rows:
+
+| | cycles | % of a sample |
+|---|---|---|
+| `engine/boot patch` | 10386 | **95%** |
+| `engine/comp+filter live` | 14114 | 130% |
+| `engine/all stages wet` | 59913 | 550% |
+
+**Roughly 70% of the boot patch is not any DSP unit.** The units actually
+running at boot -- two oscillators with one modulation row each, two chaos
+cores, DIRT, GRAIN, the looper write, two idle envelopes -- sum to about 2900
+cycles against a measured 10386. The remaining ~7500 is the render loop's own
+glue: `publishBus()`, the stage array, the chain walk, `measureGates()`, and
+the clock/sequencer/drum ticks, all running every sample whether or not
+anything downstream reads them. The desktop profiler put `render`'s self time
+at 27%; on the device the same code is three quarters of the cost, because it
+is bulk load-store work and this part is bad at that.
+
+That is where the remaining work is. Not in the voice.
+
+**The transcendental multiplier, measured rather than guessed** (cycles):
+
+| | | | |
+|---|---|---|---|
+| `exp2f` | 674 | `powf` | 665 |
+| `tanhf` | 370 | `tanf` | 249 |
+| `expf` / `logf` | 243 | `cosf` | 127 |
+| `sinf` | 108 | `sqrtf` | 80 |
+| `divide` | 61 | `floorf` | 47 |
+| **`fastExp2`** | **54** | **`fastTanh`** | **92** |
+| `multiply` | 3 | | |
+
+`sinf` is cheap and `exp2f` is not -- which is the whole answer to why changing
+the oscillator waveform barely moved the load. SIN over SQR is 180 cycles on
+top of an `exp2f` that ran regardless.
+
+**The heavy effects are mutually exclusive on this hardware.** PLATE is 4115
+cycles (38% of a sample), ENSEMBLE 2647 (24%), ROOM and SHIMMER ~2510 (23%),
+GRAIN at full density 1855 (17%), COMB 1662 (15%) against SVF's 267. Two of
+these can run together; all of them cannot, and no micro-optimisation changes
+that. `engine/all stages wet` at 550% is the proof.
+
+**The UI is 16.9 ms for a full redraw and identical on every page** -- 15.97 to
+16.95 ms across all sixteen. Flat like that means it is not the drawing, it is
+the panel push: 240x135x2 bytes over SPI is about what 16.9 ms buys. It is 42%
+of a core at 25 fps, but on the *other* core from the audio task.
+
+**This board has no PSRAM.** The engine is 272132 bytes and the largest free
+internal block after the UI is 270324, so it fits only because nothing else
+asks for anything. 7 KB of extra statics was enough to make `setup()` bail at
+"no room for the engine" -- which presents as a working UI with no sound,
+because `loop()` keeps drawing after setup returns early. Worth fixing so the
+panel says so.
+
 ## Performance findings
 
 Measured with `sample` over `bench full`, 16667 stack samples.
@@ -137,6 +195,15 @@ reaches zero and starts from silence when it comes back.
 
 - `arduino-cli` needs the sketch to be `<dirname>.ino` — hence `phoenixocore.ino`.
 - **The USB console only appears after a manual reset following each flash.**
+- **Never flash while a serial capture is open.** A reader holding the port makes
+  esptool fail with `Serial data stream stopped: Possible serial noise or
+  corruption` -- and if the upload was backgrounded alongside the capture, that
+  error goes unread and the device quietly keeps running the previous firmware.
+  Two rounds of measurements were taken off a build that did not contain the
+  code being measured. Kill the reader, upload, check it verified, then capture.
+- A single `cat` on the port gets EOF and exits immediately across a reset,
+  because the port re-enumerates. Capture with a loop that reopens until the
+  output's terminator appears.
 - A `#define` in the `.ino` reaches only the `.ino`. Every other file is its own
   translation unit. Pass build-wide defines with
   `--build-property "compiler.cpp.extra_flags=-DFOO"`; if the flash size does

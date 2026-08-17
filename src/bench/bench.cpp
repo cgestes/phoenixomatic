@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "../core/model.h"
 #include "../dsp/audio_config.h"
@@ -32,24 +33,51 @@
 namespace {
 
 // The big units -- a reverb tank, a looper buffer, four delay lines, a whole
-// engine -- do not fit in the device's internal RAM alongside the ones the
-// firmware already has. Allocated once, on first use, preferring PSRAM, the
-// same way the sketch allocates the engine. As statics they overflowed
-// dram0_0_seg by 19808 bytes and the link failed, which is at least a loud
-// way to find out.
+// engine -- cannot all exist at once on the device.
+//
+// This board has no PSRAM: the engine is 272 KB and the internal heap is about
+// 330 KB, and the largest free block after the UI is 270 KB, so the firmware's
+// own engine already misses by under two kilobytes when anything else is
+// added. As statics these overflowed dram0_0_seg by 19808 bytes; allocated and
+// held they starved the engine.
+//
+// So one at a time: each heavy section takes its unit, measures it, and gives
+// it back. Peak use is one unit, not all of them.
 template <typename T>
-T* benchNew() {
-  static T* p = nullptr;
-  if (p) return p;
+T* benchAlloc() {
 #if defined(ARDUINO)
   void* m = heap_caps_malloc(sizeof(T), MALLOC_CAP_SPIRAM);
   if (!m) m = heap_caps_malloc(sizeof(T), MALLOC_CAP_INTERNAL);
-  p = m ? new (m) T() : nullptr;
+  return m ? new (m) T() : nullptr;
 #else
-  p = new T();
+  return new T();
 #endif
-  return p;
 }
+
+template <typename T>
+void benchFree(T* p) {
+  if (!p) return;
+#if defined(ARDUINO)
+  p->~T();
+  heap_caps_free(p);
+#else
+  delete p;
+#endif
+}
+
+struct Runner;
+// Says so rather than reporting a zero, because a unit that could not be
+// allocated and a unit that costs nothing look identical in a table.
+bool benchNoRoom(Runner& r, const char* group, const char* name, const void* p);
+
+// The heavy units live here while they are being measured. At file scope
+// because the benchmark bodies are captureless lambdas -- which is deliberate:
+// a capturing lambda would put an indirection inside the timed loop.
+Looper* g_lp = nullptr;
+MultiDelay* g_dl = nullptr;
+Space* g_sp = nullptr;
+PhoenixModel* g_model = nullptr;
+PhoenixEngine* g_engine = nullptr;
 
 // Where each run's accumulated result lands, once, at the end. It is volatile
 // so nothing measured can be deleted for having no effect.
@@ -115,31 +143,52 @@ struct Runner {
   // bound -- the cost with nothing interfering -- and interference can only
   // ever add. A mean measures the machine's mood; a minimum measures the code.
   template <typename F>
-  double measure(F&& f) {
+  double measure(F&& f, int samples) {
     double best = 1e30;
     for (int r = 0; r < opt.repeats; ++r) {
-      double ns = once(opt.samples, f);
+      double ns = once(samples, f);
       if (ns < best) best = ns;
+      // Between repeats, never inside one. The bench runs in setup(), which is
+      // the loop task on core 1, and a run long enough to starve that core's
+      // idle task trips the watchdog and reboots -- which is how the engine
+      // rows went missing: everything up to the drums printed, then silence.
+      // The same rule the audio task already learned.
+      yieldToIdle();
     }
     return best;
+  }
+
+  static void yieldToIdle() {
+#if defined(ARDUINO)
+    vTaskDelay(1);
+#endif
+  }
+
+  // The engine rows render whole blocks, so they are hundreds of times slower
+  // per iteration than a single unit and need far fewer to be measured well.
+  // Left at the default, one repeat took long enough to trip the watchdog.
+  int engineBlocks() const {
+    int b = opt.samples / (8 * kBlockSize);
+    return b < 4 ? 4 : b;
   }
 
   void calibrate() {
     // The loop and the counter: what a benchmark pays that is not the thing
     // being benchmarked. It should come out near zero on any real machine; if
     // it does not, the table below is measuring the harness.
-    overhead_ns = measure([](int i) { return static_cast<float>(i); });
+    overhead_ns = measure([](int i) { return static_cast<float>(i); }, opt.samples);
   }
 
   // per: how many samples one call to f covers. Chaos runs on a stride, so its
   // per-call cost has to be divided by it to sit in the same column as the
   // others.
   template <typename F>
-  void run(const char* group, const char* name, F&& f, int per = 1) {
+  void run(const char* group, const char* name, F&& f, int per = 1,
+           int samples = 0) {
     char full[80];
     std::snprintf(full, sizeof(full), "%s/%s", group, name);
     if (!wanted(full)) return;
-    double ns = measure(f) - overhead_ns;
+    double ns = measure(f, samples > 0 ? samples : opt.samples) - overhead_ns;
     if (ns < 0.0) ns = 0.0;
     ns /= static_cast<double>(per);
     // The number that matters: what fraction of one sample's budget this is.
@@ -153,6 +202,15 @@ struct Runner {
     emit(line);
   }
 };
+
+bool benchNoRoom(Runner& r, const char* group, const char* name, const void* p) {
+  if (p) return false;
+  char line[160];
+  std::snprintf(line, sizeof(line), "%-28s %10s %10s %9s",
+                (std::string(group) + "/" + name).c_str(), "-", "-", "no room");
+  r.emit(line);
+  return true;
+}
 
 // --- the units --------------------------------------------------------------
 
@@ -175,6 +233,12 @@ void benchPrimitives(Runner& r) {
   r.run(g, "divide", [](int) { return 1.0f / vx; });
   r.run(g, "multiply", [](int) { return 1.0f * vx; });
   r.run(g, "fastTanh", [](int) { return fastTanh(vx); });
+  r.run(g, "fastExp2", [](int) { return fastExp2(vx); });
+  // exp2f(0) is a fast path in the library and the oscillator hits it whenever
+  // nothing is modulating the pitch, so the honest comparison needs both: the
+  // cost of the call that is being replaced is the *non*-zero one.
+  static volatile float vz = 0.0f;
+  r.run(g, "exp2f(0)", [](int) { return std::exp2(vz); });
 }
 
 void benchOsc(Runner& r) {
@@ -278,17 +342,19 @@ void benchFx(Runner& r) {
 }
 
 void benchLooper(Runner& r) {
-  static Looper& lp = *benchNew<Looper>();
+  g_lp = benchAlloc<Looper>();
+  if (benchNoRoom(r, "looper", "all", g_lp)) return;
+  Looper& lp = *g_lp;
   lp.init(static_cast<float>(kSampleRate));
   r.run("looper", "write", [](int i) {
-    lp.write((i & 1) ? 0.4f : -0.4f, 0.2f);
+    g_lp->write((i & 1) ? 0.4f : -0.4f, 0.2f);
     return 1.0f;
   });
   lp.setGlitchLength(120.0f);
   lp.setGlitchPitch(1.0f);
   r.run("looper", "glitch", [](int i) {
     float l, rr;
-    lp.glitch((i & 255) == 0, true, &l, &rr);
+    g_lp->glitch((i & 255) == 0, true, &l, &rr);
     return l + rr;
   });
   lp.setGrainSize(80.0f);
@@ -302,27 +368,33 @@ void benchLooper(Runner& r) {
     lp.setGrainDensity(dens[i]);
     r.run("looper", names[i], [](int) {
       float l, rr;
-      lp.grain(&l, &rr);
+      g_lp->grain(&l, &rr);
       return l + rr;
     });
   }
+  benchFree(g_lp); g_lp = nullptr;
 }
 
 void benchDelay(Runner& r) {
-  static MultiDelay& dl = *benchNew<MultiDelay>();
+  g_dl = benchAlloc<MultiDelay>();
+  if (benchNoRoom(r, "delay", "4 taps", g_dl)) return;
+  MultiDelay& dl = *g_dl;
   dl.init(static_cast<float>(kSampleRate));
   for (int i = 0; i < 4; ++i) dl.setTap(i, 80.0f * (i + 1), 0.7f, i * 0.5f - 0.75f);
   dl.setFeedback(0.5f);
   dl.setDamp(0.4f);
   r.run("delay", "4 taps", [](int i) {
     float l, rr;
-    dl.process((i & 1) ? 0.4f : -0.4f, &l, &rr);
+    g_dl->process((i & 1) ? 0.4f : -0.4f, &l, &rr);
     return l + rr;
   });
+  benchFree(g_dl); g_dl = nullptr;
 }
 
 void benchSpace(Runner& r) {
-  static Space& sp = *benchNew<Space>();
+  g_sp = benchAlloc<Space>();
+  if (benchNoRoom(r, "space", "all", g_sp)) return;
+  Space& sp = *g_sp;
   for (int m = 0; m < SPACE_MODE_COUNT; ++m) {
     sp.init(static_cast<float>(kSampleRate));
     sp.setMode(static_cast<uint8_t>(m));
@@ -331,10 +403,11 @@ void benchSpace(Runner& r) {
     sp.setDamp(0.4f);
     r.run("space", kSpaceModeLabel[m], [](int i) {
       float l, rr;
-      sp.process((i & 1) ? 0.4f : -0.4f, true, &l, &rr);
+      g_sp->process((i & 1) ? 0.4f : -0.4f, true, &l, &rr);
       return l + rr;
     });
   }
+  benchFree(g_sp); g_sp = nullptr;
 }
 
 void benchDrums(Runner& r) {
@@ -357,35 +430,48 @@ void benchDrums(Runner& r) {
 // glue -- the modulation gathering, the stage array, the chain walk -- and
 // nothing else measures that.
 void benchEngine(Runner& r) {
-  static PhoenixModel& model = *benchNew<PhoenixModel>();
-  static PhoenixEngine* engine = nullptr;
-  if (!engine) {
+  g_model = benchAlloc<PhoenixModel>();
+  if (benchNoRoom(r, "engine", "all", g_model)) return;
+  PhoenixModel& model = *g_model;
 #if defined(ARDUINO)
-    void* m = heap_caps_malloc(sizeof(PhoenixEngine), MALLOC_CAP_SPIRAM);
-    if (!m) m = heap_caps_malloc(sizeof(PhoenixEngine), MALLOC_CAP_INTERNAL);
-    if (!m) { r.emit("engine/boot patch            -- no room to allocate"); return; }
-    engine = new (m) PhoenixEngine(model, static_cast<float>(kSampleRate));
-#else
-    engine = new PhoenixEngine(model, static_cast<float>(kSampleRate));
-#endif
+  void* m = heap_caps_malloc(sizeof(PhoenixEngine), MALLOC_CAP_INTERNAL);
+  if (!m) {
+    benchFree(g_model); g_model = nullptr;
+    benchNoRoom(r, "engine", "all", nullptr);
+    return;
   }
+  g_engine = new (m) PhoenixEngine(model, static_cast<float>(kSampleRate));
+#else
+  g_engine = new PhoenixEngine(model, static_cast<float>(kSampleRate));
+#endif
   model.playing = true;
   static int16_t buf[kBlockSize * kChannels];
   r.run("engine", "boot patch",
-        [](int) { engine->render(buf, kBlockSize); return 1.0f; }, kBlockSize);
+        [](int) { g_engine->render(buf, kBlockSize); return 1.0f; }, kBlockSize,
+        r.engineBlocks());
 
   // Everything audible, which is what the machine sounds like when it is being
   // played rather than when it has just been switched on.
   model.comp.mute = false;
   model.filter.mute = false;
   r.run("engine", "comp+filter live",
-        [](int) { engine->render(buf, kBlockSize); return 1.0f; }, kBlockSize);
+        [](int) { g_engine->render(buf, kBlockSize); return 1.0f; }, kBlockSize,
+        r.engineBlocks());
 
   model.space.mix = 1.0f;
   model.delay.mix = 1.0f;
   model.fx.mix = 1.0f;
   r.run("engine", "all stages wet",
-        [](int) { engine->render(buf, kBlockSize); return 1.0f; }, kBlockSize);
+        [](int) { g_engine->render(buf, kBlockSize); return 1.0f; }, kBlockSize,
+        r.engineBlocks());
+#if defined(ARDUINO)
+  g_engine->~PhoenixEngine();
+  heap_caps_free(g_engine);
+#else
+  delete g_engine;
+#endif
+  g_engine = nullptr;
+  benchFree(g_model); g_model = nullptr;
 }
 
 }  // namespace

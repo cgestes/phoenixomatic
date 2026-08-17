@@ -503,7 +503,7 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
         default:             size += v * 100.0f; break;
       }
     }
-    looper_.setGrainPitch(shimmerRatio(gr.pitch) * std::exp2(pitch_oct));
+    looper_.setGrainPitch(shimmerRatio(gr.pitch) * fastExp2(pitch_oct));
     float grp = gr.sync.sync ? mainPeriodMs() : 0.0f;
     if (grp > 0.0f) size = grp * clockRatioValue(gr.sync.ratio);
     looper_.setGrainSize(size);
@@ -545,7 +545,7 @@ void PhoenixEngine::stageDelay(float* l, float* r) {
   // Sync scales the whole pattern rather than moving each tap: the taps keep
   // the spacing you gave them and the first one lands on the ratio, which is
   // what a delay pattern is -- a shape, at a tempo.
-  float scale = octaves == 0.0f ? 1.0f : std::exp2(octaves);
+  float scale = octaves == 0.0f ? 1.0f : fastExp2(octaves);
   float dp = dl.sync.sync ? mainPeriodMs() : 0.0f;
   if (dp > 0.0f && dl.tap[0].time_ms > 1.0f) {
     scale *= (dp * clockRatioValue(dl.sync.ratio)) / dl.tap[0].time_ms;
@@ -913,8 +913,8 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
         else octaves += m.amount * bus_[m.src] * kFilterModOctaves;
       }
       // 20 Hz to about 8 kHz across the knob, then the modulation on top.
-      float base = 20.0f * std::exp2(f.freq * 8.6f);
-      filter_.setCutoff(base * std::exp2(octaves));
+      float base = 20.0f * fastExp2(f.freq * 8.6f);
+      filter_.setCutoff(base * fastExp2(octaves));
       float res = f.res + res_mod;
       filter_.setResonance(res < 0.0f ? 0.0f : (res > 1.0f ? 1.0f : res));
       // The same dial as a position rather than a frequency. VOWEL travels

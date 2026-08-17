@@ -162,6 +162,7 @@ void pollKeyboard() {
 // can mix your way out of. It also handed playRaw one buffer over and over,
 // and playRaw does not copy: it plays from the pointer you gave it, so the
 // next render was overwriting audio that had not been played yet.
+#if !PHX_BENCH
 void audioTask(void*) {
   static int16_t bufs[kAudioBuffers][kBlockSize * kChannels];
   int slot = 0;
@@ -199,6 +200,7 @@ void audioTask(void*) {
     vTaskDelay(1);
   }
 }
+#endif  // !PHX_BENCH -- the audio task is the instrument, not the bench
 
 }  // namespace
 
@@ -257,11 +259,19 @@ static void benchUi() {
 }
 
 static void runBench() {
+  // The port re-enumerates across a reset, so a host capture takes a couple of
+  // seconds to reattach and the first rows are printed into nothing. Measured
+  // it happening: a run came back starting at fx/PHASER with every primitive
+  // missing. Waiting here costs nothing and makes the file complete.
+  delay(4000);
   Serial.println("");
   Serial.printf("# phoenixocore bench -- %u MHz, %d Hz\n",
                 (unsigned)getCpuFrequencyMhz(), kSampleRate);
   BenchOptions opt;
   benchRunAll(benchLine, nullptr, opt);
+  // Only now, with the engine's memory given back: the UI is 8.5 KB of heap
+  // and 2 KB of headroom is all the engine ever had.
+  g_ui = new PhoenixDisplay(g_display, g_model);
   Serial.println("");
   Serial.println("# UI, full redraw. ms and cycles per frame, %% of a 40 ms frame");
   Serial.printf("%-28s %10s %10s %9s\n", "page", "ms/frame", "cycles", "%frame");
@@ -287,9 +297,20 @@ void setup() {
   g_display.clear(IGfxColor(0x0A0B0D));
   boot("display");
 
+#if PHX_BENCH
+  // Before the UI exists, not after. The engine is 272132 bytes and the
+  // largest free block once PhoenixDisplay is allocated is 270324 -- so the
+  // engine rows came back "no room" on the first device run, which is the
+  // whole point of printing that instead of a zero. runBench builds the UI
+  // itself, after the DSP table, for the redraw benchmarks.
+  runBench();
+  while (true) delay(1000);
+#endif
+
   g_ui = new PhoenixDisplay(g_display, g_model);
   boot(g_ui ? "ui" : "ui FAILED");
 
+#if !PHX_BENCH
   // Big enough that where it lives matters. PSRAM first when the build has
   // it, because 272 KB out of an internal heap this size is most of it.
   void* mem = heap_caps_malloc(sizeof(PhoenixEngine), MALLOC_CAP_SPIRAM);
@@ -319,17 +340,9 @@ void setup() {
   }
   M5Cardputer.Speaker.begin();
   M5Cardputer.Speaker.setVolume(160);
-
-#if PHX_BENCH
-  // The bench replaces the instrument: no audio task, no UI loop, nothing
-  // else on either core to interfere with a cycle count. Results go to the
-  // serial port, and the host redirects them into a file.
-  runBench();
-  return;
-#endif
-
   xTaskCreatePinnedToCore(audioTask, "phx_audio", 8192, nullptr, 2,
                           &g_audio_task, 0);
+#endif  // PHX_BENCH
 
   g_last_ms = millis();
 }
