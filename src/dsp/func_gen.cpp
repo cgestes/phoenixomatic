@@ -101,6 +101,14 @@ float FuncGen::contour(float x, bool rising) const {
 
 void FuncGen::process(int dt_samples) {
   if (dt_samples <= 0) return;
+  // An envelope that has finished and has not been asked again is a pow and an
+  // exp a sample, spent arriving at zero. Both generators run whether or not
+  // anything is listening, so this is the common case rather than the rare one.
+  if (stage_ == IDLE && level_ <= 0.0f && !gate_ && mode_ != FUNC_CYCLE) {
+    out_ = 0.0f;
+    smoothed_ = 0.0f;
+    return;
+  }
   float dt = static_cast<float>(dt_samples);
 
   // One whole rise and fall takes 1/rate. SLOPE splits that between them, so

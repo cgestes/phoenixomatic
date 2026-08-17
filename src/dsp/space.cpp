@@ -246,7 +246,12 @@ void Space::setMode(uint8_t mode) {
 }
 
 void Space::setSize(float v) {
-  size_ = clamp01(v);
+  float nv = clamp01(v);
+  // Twelve delays, fourteen output taps and a pow, recomputed every sample to
+  // land on the number already there.
+  if (nv == size_ && mode_ == size_mode_) return;
+  size_ = nv;
+  size_mode_ = mode_;
   // IRON rings rather than reverberates, so its longest line is about 25 ms —
   // short enough that the comb resonance lands in the audible range and you
   // hear a pitch rather than a space.
@@ -311,7 +316,9 @@ void Space::setSize(float v) {
 }
 
 void Space::setDecay(float v) {
-  decay_ = clamp01(v);
+  float nv = clamp01(v);
+  if (nv == decay_) return;
+  decay_ = nv;
   // The top of the range is unity, and is meant to be. It used to stop at
   // 0.98, on the grounds that a network at unity gain does not decay -- true,
   // and the point: with a limiter in the loop that is a tail that hangs
@@ -329,7 +336,9 @@ void Space::setDecay(float v) {
 }
 
 void Space::setDamp(float v) {
-  damp_ = clamp01(v);
+  float nv = clamp01(v);
+  if (nv == damp_) return;
+  damp_ = nv;
   damp_coeff_ = dampCoeff(damp_);
 #if !defined(PHX_EMBEDDED)
   mi_.setDamp(damp_);
@@ -356,7 +365,9 @@ void Space::setShimmerAlgo(uint8_t a) {
   }
 }
 void Space::setDrive(float v) {
-  drive_ = clamp01(v);
+  float nv = clamp01(v);
+  if (nv == drive_) return;
+  drive_ = nv;
   drive_pre_ = 1.0f + drive_ * 6.0f;
   // Stored as a reciprocal: the loop multiplied by this four times a sample
   // and division is the expensive form.
@@ -552,7 +563,7 @@ void Space::processFdn(float in, bool gate_open, float* left, float* right) {
   for (int i = 0; i < kLines; ++i) {
     float fed = t[i] + shimmer_in;
     float v = x * 0.35f + fed * fb_gain_;
-    if (saturate) v = std::tanh(v * drive_pre_) * drive_post_;
+    if (saturate) v = fastTanh(v * drive_pre_) * drive_post_;
     // Always, in every mode: DECAY reaches unity now, and a unity loop needs
     // something that says no. Transparent until the tail is nearly full scale.
     writeLine(&fdn_[i], softLimit(v));

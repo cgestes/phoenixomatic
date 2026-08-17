@@ -125,6 +125,7 @@ class Space {
 
   float sample_rate_ = 22050.0f;
   uint8_t mode_ = SPACE_ROOM;
+  uint8_t size_mode_ = 0xFF;   // which mode the lengths were built for
   float size_ = 0.5f, decay_ = 0.6f, damp_ = 0.5f, drive_ = 0.0f;
   float shimmer_mix_[kShimmerCount] = {};
   float shift_rate_[kShimmerCount] = {};

@@ -131,7 +131,7 @@ float Dirt::process(float in) {
       ring_phase_ += ring_hz / sample_rate_;
       ring_phase_ -= std::floor(ring_phase_);
       x *= 1.0f + std::sin(ring_phase_ * kTwoPi) * drive_ * 0.7f;
-      x = std::tanh(x * 3.0f);
+      x = fastTanh(x * 3.0f);
       x = std::sin(clamp1(x) * kTwoPi) * 0.6f;
       // Sample and hold, faster the further the dial goes. Per instance, not
       // the file-scope statics the reference used — those made every voice
@@ -144,7 +144,7 @@ float Dirt::process(float in) {
       break;
     }
     default:
-      x = std::tanh(x);
+      x = fastTanh(x);
       break;
   }
 

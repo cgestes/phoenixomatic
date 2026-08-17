@@ -91,6 +91,13 @@ void Filter::setCutoff(float hz) {
   float nyq = sample_rate_ * 0.45f;
   if (hz < 20.0f) hz = 20.0f;
   if (hz > nyq) hz = nyq;
+  // Nothing below this line is cheap: a tan, an exp and two square roots. The
+  // engine calls this once a sample because the rungler may be sweeping the
+  // cutoff -- but most of the time nothing is, and then every one of those was
+  // being recomputed to arrive at the number already in the variable. On a
+  // desktop that is invisible. On the Cardputer they are software routines of
+  // a few hundred cycles each, which is where the budget went.
+  if (hz == cutoff_hz_) return;
   cutoff_hz_ = hz;
   g_ = std::tan(kPi * hz / sample_rate_);
   updateCoefficients();
@@ -99,6 +106,7 @@ void Filter::setCutoff(float hz) {
 void Filter::setResonance(float r) {
   if (r < 0.0f) r = 0.0f;
   if (r > 1.0f) r = 1.0f;
+  if (r == res_) return;
   res_ = r;
   // k is 1/Q, and it is what decides whether this rings or sings. Damping and
   // the loss in the loop are the same sign, so a k that only *approaches* zero
@@ -218,7 +226,7 @@ float Filter::process(float in) {
   ic1_ -= nl_ * d * d * d;
   // A backstop far above where the cubic settles, for the case where the
   // cutoff is being modulated faster than the amplitude can follow.
-  ic1_ = std::tanh(ic1_ * 0.5f) * 2.0f;
+  ic1_ = fastTanh(ic1_ * 0.5f) * 2.0f;
   // A hard stop on the other integrator, which nothing else bounds. The fade
   // in updateCoefficients is what actually keeps this filter stable; this is
   // the belt to its braces, four times higher than anything musical reaches,
@@ -298,7 +306,7 @@ float Filter::processLadder(float in) {
     // filter with an edge on it and the top is the howl.
     u = in - res_ * res_ * 1.1f * (y4 > 0.0f ? 1.0f : -1.0f);
   } else {
-    u = in - kres_ * std::tanh(y4 * 4.0f) * 0.25f;
+    u = in - kres_ * fastTanh(y4 * 4.0f) * 0.25f;
   }
 
   float y1 = gl_ * u  + S1;
@@ -570,7 +578,7 @@ float Filter::processComb(float in) {
   float hp = y - dc_x_ + 0.9975f * dc_y_;
   dc_x_ = y;
   dc_y_ = hp;
-  float into = std::tanh(in + hp * fb);
+  float into = fastTanh(in + hp * fb);
   comb_[comb_write_] = into;
   comb_write_ = comb_write_ + 1 >= kCombMax ? 0 : comb_write_ + 1;
   return clamp1(y);
