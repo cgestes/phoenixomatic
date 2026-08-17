@@ -178,8 +178,12 @@ DIRT at mix 1.0 and GRAIN at 0.5, everything else dry):
 |---|---|
 | full engine | 146% |
 | `PHX_NO_EFFECTS=1` | ~100% |
-| `+ PHX_NO_FILTER=1` | (measuring) |
+| `+ PHX_NO_FILTER=1` | 63% |
 
-The filter row is the interesting one: the boot patch has the filter muted, so
-whatever that switch saves is exactly what the muted-filter waste above was
-costing, and the fix collects it without a switch.
+So at the boot patch: DIRT + GRAIN + the looper's ring buffer cost ~46%, and
+the **muted** filter cost ~37% -- the largest single item found, for something
+nobody could hear. That one needed no switch, only the `mute` guard above.
+
+What is left in the 63% is the voice itself plus the sequencers, the envelope
+generators, the drum triggers and the chain walk. Level 2 -- two oscillators,
+chaos, the runglers and the comparator -- is 40% of it.
