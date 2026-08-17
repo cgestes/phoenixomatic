@@ -1,0 +1,62 @@
+#!/bin/zsh
+# Build and flash the Cardputer.
+#
+# This exists for one line: `-O2`.
+#
+# The esp32 core builds everything at -Os. For a UI that is the right choice
+# and for a per-sample DSP loop it is not: measured on the device, the same
+# firmware went from 146% of real time to 74% with no source change at all.
+# There is no way to ask for that from inside a sketch -- Arduino takes the
+# optimisation level from the core's platform.txt -- so it has to come from the
+# command line, and a command line nobody has written down is a command line
+# that gets forgotten. Hence this file.
+#
+#   ./flash.sh                 build and upload the instrument
+#   ./flash.sh --build         build only
+#   ./flash.sh --bench         the measuring bench instead (src/bench/bench.h)
+#   ./flash.sh -DPHX_NO_EFFECTS=1 ...   extra defines, passed through
+#
+# After uploading: the USB console only appears after a *manual* reset, and
+# never flash while something is reading the serial port -- esptool fails with
+# "Serial data stream stopped" and, if you are not watching, the device quietly
+# keeps running the previous firmware.
+set -e
+
+FQBN=esp32:esp32:m5stack_cardputer
+PORT=${PHX_PORT:-$(/bin/ls /dev/cu.usbmodem* 2>/dev/null | head -1)}
+OUT=${PHX_BUILD_DIR:-build/cardputer}
+
+BUILD_ONLY=0
+DEFINES=()
+for a in "$@"; do
+  case $a in
+    --build) BUILD_ONLY=1 ;;
+    --bench) DEFINES+=(-DPHX_BENCH=1) ;;
+    *) DEFINES+=($a) ;;
+  esac
+done
+
+echo "==> building into $OUT"
+arduino-cli compile --fqbn "$FQBN" \
+  --build-property "compiler.optimization_flags=-O2" \
+  ${DEFINES:+--build-property "compiler.cpp.extra_flags=${DEFINES}"} \
+  --output-dir "$OUT"
+
+if (( BUILD_ONLY )); then exit 0; fi
+
+if [[ -z "$PORT" ]]; then
+  echo "no /dev/cu.usbmodem* found -- set PHX_PORT" >&2
+  exit 1
+fi
+
+# Anything holding the port makes the upload fail, and the failure is easy to
+# miss. Say so rather than producing a confusing esptool error.
+if /usr/sbin/lsof "$PORT" >/dev/null 2>&1; then
+  echo "$PORT is open in another process -- close it first" >&2
+  /usr/sbin/lsof "$PORT" >&2
+  exit 1
+fi
+
+echo "==> uploading to $PORT"
+arduino-cli upload -p "$PORT" --fqbn "$FQBN" --input-dir "$OUT"
+echo "==> done. Press RESET on the device for the USB console."
