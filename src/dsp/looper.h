@@ -70,6 +70,12 @@ class Looper {
     float age = 0.0f;      // 0..len
     float len = 1.0f;
     float pan = 0.0f;
+    // Worked out once, when the grain starts. The pan does not move for the
+    // life of a grain, so a cos and a sin per grain per sample were being
+    // spent arriving at the same two numbers -- sixteen library calls a sample
+    // with eight grains in the air.
+    float gain_l = 1.0f;
+    float gain_r = 1.0f;
   };
 
   uint32_t rng();

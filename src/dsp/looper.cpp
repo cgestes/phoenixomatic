@@ -4,12 +4,35 @@
 
 #include "dsp_math.h"
 
+namespace {
+
+// The grain window: a raised cosine, built once.
+//
+// It moves with the grain's age so it cannot be hoisted the way the pan gains
+// were, but 256 points read with interpolation are within a ten thousandth of
+// the real curve and cost an index and a multiply instead of a library call --
+// which was being made once per grain per sample, eight times over.
+constexpr int kWinPoints = 256;
+float g_window[kWinPoints + 1];
+bool g_window_ready = false;
+
+void buildWindow() {
+  if (g_window_ready) return;
+  for (int i = 0; i <= kWinPoints; ++i) {
+    float u = static_cast<float>(i) / static_cast<float>(kWinPoints);
+    g_window[i] = 0.5f - 0.5f * std::cos(u * kTwoPi);
+  }
+  g_window_ready = true;
+}
+}  // namespace
+
 void Looper::init(float sample_rate) {
   sample_rate_ = sample_rate > 1.0f ? sample_rate : kSampleRate;
   reset();
 }
 
 void Looper::reset() {
+  buildWindow();
   for (int i = 0; i < kLen; ++i) buf_[i] = 0.0f;
 #if defined(PHX_LOOPER_STEREO)
   for (int i = 0; i < kLen; ++i) buf_r_[i] = 0.0f;
@@ -169,6 +192,11 @@ void Looper::grain(float* left, float* right) {
       g.pos = static_cast<float>(write_) - grain_len_ - back;
       g.step = grain_step_;
       g.pan = ((rng() >> 8) * (1.0f / 16777216.0f) * 2.0f - 1.0f) * grain_spread_;
+      // The two gains the pan implies, settled here rather than recomputed for
+      // every sample of the grain's life.
+      float ang = (g.pan * 0.5f + 0.5f) * kHalfPi;
+      g.gain_l = std::cos(ang) * kSqrt2;
+      g.gain_r = std::sin(ang) * kSqrt2;
       break;
     }
   }
@@ -179,8 +207,20 @@ void Looper::grain(float* left, float* right) {
     if (!g.on) continue;
     // Raised cosine: it starts and ends at exactly zero, so grains can overlap
     // without the seams adding up into clicks.
+    // The window, from a table rather than a cosine. This one does move with
+    // the grain's age, so it cannot be hoisted the way the pan was -- but a
+    // 256-point raised cosine read with interpolation is within a ten
+    // thousandth of the real curve and costs an index and a multiply.
     float u = g.age / g.len;
-    float w = 0.5f - 0.5f * std::cos(u * kTwoPi);
+    float w;
+    if (u <= 0.0f || u >= 1.0f) {
+      w = 0.0f;
+    } else {
+      float x = u * static_cast<float>(kWinPoints);
+      int wi = static_cast<int>(x);
+      float wf = x - static_cast<float>(wi);
+      w = g_window[wi] + (g_window[wi + 1] - g_window[wi]) * wf;
+    }
     float vl, vr;
     read(g.pos, &vl, &vr);
     vl *= w;
@@ -188,9 +228,8 @@ void Looper::grain(float* left, float* right) {
     // Panned, but starting from what the two channels already were rather
     // than from one number in the middle: a grain taken out of a wide passage
     // keeps its own width, and PAN moves it from there.
-    float ang = (g.pan * 0.5f + 0.5f) * kHalfPi;
-    l += vl * std::cos(ang) * kSqrt2;
-    r += vr * std::sin(ang) * kSqrt2;
+    l += vl * g.gain_l;
+    r += vr * g.gain_r;
     g.pos += g.step;
     g.age += 1.0f;
     if (g.age >= g.len) g.on = false;
