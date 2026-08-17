@@ -13,6 +13,7 @@
 #include <emscripten/emscripten.h>
 #endif
 
+#include "../src/bench/bench.h"
 #include "../src/core/model.h"
 #include "../src/dsp/audio_config.h"
 #include "../src/dsp/phoenix_engine.h"
@@ -194,7 +195,31 @@ int captureAll(SDLDisplay& gfx, PhoenixModel& model, PhoenixDisplay& ui,
   return 0;
 }
 
+// `phoenixomatic bench [out.txt]` runs the measuring bench and exits, before
+// SDL is touched -- an audio device and a window would only add noise to it.
+// Temporary; see src/bench/bench.h.
+namespace {
+void benchLine(void* ctx, const char* line) {
+  printf("%s\n", line);
+  if (ctx) { fprintf(static_cast<FILE*>(ctx), "%s\n", line); }
+}
+int runBench(int argc, char** argv) {
+  BenchOptions opt;
+  const char* out = argc > 2 ? argv[2] : nullptr;
+  for (int i = 2; i < argc; ++i) {
+    if (SDL_strcmp(argv[i], "--only") == 0 && i + 1 < argc) { opt.filter = argv[++i]; out = nullptr; }
+    else if (SDL_strcmp(argv[i], "--samples") == 0 && i + 1 < argc) opt.samples = atoi(argv[++i]);
+    else if (SDL_strcmp(argv[i], "--quick") == 0) { opt.samples = 4000; opt.repeats = 1; }
+  }
+  FILE* fp = out ? fopen(out, "w") : nullptr;
+  benchRunAll(benchLine, fp, opt);
+  if (fp) { fclose(fp); printf("phoenixomatic: wrote %s\n", out); }
+  return 0;
+}
+}  // namespace
+
 int main(int argc, char** argv) {
+  if (argc > 1 && SDL_strcmp(argv[1], "bench") == 0) return runBench(argc, argv);
   int scale = kDefaultScale;
   bool shot_mode = argc > 2 && SDL_strcmp(argv[1], "shot") == 0;
   // --audio-list prints the outputs and --audio N picks one, for when the
@@ -210,9 +235,11 @@ int main(int argc, char** argv) {
           "\n"
           "usage: phoenixomatic [scale] [options]\n"
           "       phoenixomatic shot <dir>\n"
+          "       phoenixomatic bench [out.txt]\n"
           "\n"
           "  scale            window size, 1..8 (default %d)\n"
           "  shot <dir>       write a BMP of every screen and exit\n"
+          "  bench [out]      measure every DSP unit and exit\n"
           "  --audio-list     list the audio outputs and exit\n"
           "  --audio <n>      start on output n (-1 is the system default)\n"
           "  -h, --help       this\n"

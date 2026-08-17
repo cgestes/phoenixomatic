@@ -89,6 +89,13 @@ inline constexpr int atMaxRate(int samples_at_22050) {
 #define PHX_NO_SEQ 0
 #endif
 
+// -DPHX_BENCH=1 turns the firmware into the measuring bench: it prints the
+// table from src/bench/bench.h over the serial port and never starts the audio
+// task or the UI loop. Temporary, like the rest.
+#if !defined(PHX_BENCH)
+#define PHX_BENCH 0
+#endif
+
 // Interleaved stereo. The Cardputer's speaker is mono but its headphone jack
 // is not, and DELAY and SPACE are the only things on the machine that make the
 // channels differ. Named because the frames-versus-samples contract otherwise

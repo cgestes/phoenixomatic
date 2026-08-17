@@ -47,6 +47,7 @@ SOURCES := \
   ../src/dsp/mi_reverb.cpp \
   ../src/dsp/daisy_bits.cpp \
   ../src/dsp/phoenix_engine.cpp \
+  ../src/bench/bench.cpp \
   ../src/ui/text_screen.cpp \
   ../src/ui/phoenix_display.cpp \
   ../src/ui/components/mod_bank_view.cpp \

@@ -22,6 +22,7 @@
 #undef KEY_ENTER
 
 #include "cardputer_display.h"
+#include "src/bench/bench.h"
 #include "src/core/model.h"
 #include "src/dsp/audio_config.h"
 #include "src/dsp/phoenix_engine.h"
@@ -213,6 +214,63 @@ static void boot(const char* what) {
   Serial.flush();
 }
 
+#if PHX_BENCH
+// Temporary; see src/bench/bench.h. The DSP table is shared with the desktop,
+// and the two benches below are device-only because a panel and a redraw only
+// exist here -- and because the load number in the header measures render()
+// alone, so anything the drawing costs has been invisible until now.
+static void benchLine(void*, const char* line) {
+  Serial.println(line);
+  Serial.flush();
+}
+
+static void benchUi() {
+  if (!g_ui) return;
+  char line[160];
+  // A frame is drawn at most every 40 ms (25 fps), so the fair comparison is
+  // against that, not against a sample: a draw costing 8 ms is a fifth of the
+  // frame period and a fifth of a core, whatever the audio is doing.
+  // Walked with nextPage rather than indexed, because that is the only way in
+  // and because it skips the pages the current machine mode hides -- which are
+  // exactly the pages that would otherwise be benchmarked and never drawn.
+  const char* first = g_ui->pageTitle();
+  for (int n = 0; n < 40; ++n) {
+    if (n) {
+      g_ui->nextPage();
+      if (strcmp(g_ui->pageTitle(), first) == 0) break;
+    }
+    g_ui->update(0.04f);              // once, so the first-draw cost is not counted
+    uint32_t best = 0xFFFFFFFFu;
+    for (int r = 0; r < 5; ++r) {
+      g_ui->invalidate();             // a full redraw, which is the worst case
+      uint32_t t0 = esp_cpu_get_cycle_count();
+      g_ui->update(0.04f);
+      uint32_t d = esp_cpu_get_cycle_count() - t0;
+      if (d < best) best = d;
+    }
+    double ms = static_cast<double>(best) / (getCpuFrequencyMhz() * 1000.0);
+    snprintf(line, sizeof(line), "%-28s %10.3f %10u %9.2f",
+             g_ui->pageTitle(), ms, static_cast<unsigned>(best),
+             ms / 40.0 * 100.0);
+    benchLine(nullptr, line);
+  }
+}
+
+static void runBench() {
+  Serial.println("");
+  Serial.printf("# phoenixocore bench -- %u MHz, %d Hz\n",
+                (unsigned)getCpuFrequencyMhz(), kSampleRate);
+  BenchOptions opt;
+  benchRunAll(benchLine, nullptr, opt);
+  Serial.println("");
+  Serial.println("# UI, full redraw. ms and cycles per frame, %% of a 40 ms frame");
+  Serial.printf("%-28s %10s %10s %9s\n", "page", "ms/frame", "cycles", "%frame");
+  benchUi();
+  Serial.println("# bench done");
+  Serial.flush();
+}
+#endif
+
 void setup() {
   Serial.begin(115200);
   // The host has to enumerate the CDC endpoint before anything sent to it is
@@ -261,6 +319,15 @@ void setup() {
   }
   M5Cardputer.Speaker.begin();
   M5Cardputer.Speaker.setVolume(160);
+
+#if PHX_BENCH
+  // The bench replaces the instrument: no audio task, no UI loop, nothing
+  // else on either core to interfere with a cycle count. Results go to the
+  // serial port, and the host redirects them into a file.
+  runBench();
+  return;
+#endif
+
   xTaskCreatePinnedToCore(audioTask, "phx_audio", 8192, nullptr, 2,
                           &g_audio_task, 0);
 

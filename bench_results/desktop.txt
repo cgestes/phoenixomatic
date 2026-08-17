@@ -1,0 +1,67 @@
+# rate 22050 Hz, 20000 samples x 3, budget 45351 ns/sample
+unit                            ns/samp     cycles   %budget
+# loop overhead 1.0 ns, subtracted
+prim/sinf                           0.7          0      0.00
+prim/cosf                           1.0          0      0.00
+prim/exp2f                          0.7          0      0.00
+prim/expf                           0.7          0      0.00
+prim/logf                           1.4          0      0.00
+prim/powf                           2.8          0      0.01
+prim/tanf                           1.3          0      0.00
+prim/tanhf                          1.0          0      0.00
+prim/sqrtf                          0.0          0      0.00
+prim/floorf                         0.0          0      0.00
+prim/fmodf                          0.0          0      0.00
+prim/divide                         0.0          0      0.00
+prim/multiply                       0.0          0      0.00
+prim/fastTanh                       0.0          0      0.00
+osc/SIN                            11.5          0      0.03
+osc/TRI                             6.2          0      0.01
+osc/SAW                             5.9          0      0.01
+osc/SQR                             5.9          0      0.01
+osc/SIN+7mods                      24.4          0      0.05
+osc/SIN+1mod                       14.6          0      0.03
+chaos/SLOTH                        16.4          0      0.04
+chaos/LORENZ                        9.8          0      0.02
+chaos/ROSSLER                      14.9          0      0.03
+chaos/RND                          17.2          0      0.04
+chaos/RUNGLER                       0.0          0      0.00
+chaos/CLOCKED                       1.6          0      0.00
+func/CYCLE                          6.7          0      0.01
+func/AR-idle                        3.6          0      0.01
+filter/SVF                         19.8          0      0.04
+filter/ACID                        28.8          0      0.06
+filter/VOWEL                       14.7          0      0.03
+filter/COMB                        18.9          0      0.04
+filter/1-BIT                       19.8          0      0.04
+filter/SCREAM                      21.9          0      0.05
+filter/MORPH                       19.9          0      0.04
+filter/setCutoff                    5.9          0      0.01
+dirt/SOFT                           3.6          0      0.01
+dirt/SAVAGE                         6.2          0      0.01
+dirt/BRUTAL                         4.7          0      0.01
+dirt/ANNIHIL                       12.5          0      0.03
+fx/PHASER                          12.7          0      0.03
+fx/FLANGER                         14.6          0      0.03
+fx/CHORUS                          22.3          0      0.05
+fx/ENSEMBL                         30.7          0      0.07
+looper/write                        1.7          0      0.00
+looper/glitch                       3.4          0      0.01
+looper/grain d=0                    6.4          0      0.01
+looper/grain d=.5                  17.8          0      0.04
+looper/grain d=1                   27.2          0      0.06
+delay/4 taps                       16.9          0      0.04
+space/ROOM                         45.9          0      0.10
+space/SHIMMER                      48.3          0      0.11
+space/IRON                         18.5          0      0.04
+space/PLATE                        54.4          0      0.12
+space/CLOUD                        31.2          0      0.07
+space/MI-CLOUD                     34.5          0      0.08
+space/MI-RINGS                     20.3          0      0.04
+drum/KIK                           14.5          0      0.03
+drum/SNR                            7.5          0      0.02
+drum/HH                             4.7          0      0.01
+drum/OH                             4.7          0      0.01
+engine/boot patch                 176.7          0      0.39
+engine/comp+filter live           169.3          0      0.37
+engine/all stages wet             278.9          0      0.61
