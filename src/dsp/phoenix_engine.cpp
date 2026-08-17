@@ -154,6 +154,15 @@ void PhoenixEngine::publishBus() {
   bus_[SRC_FN2] = func_[1].value();
 }
 
+// True if any live row is aimed at that destination -- so a stage whose mix
+// reads zero but is being modulated upward is not skipped.
+bool PhoenixEngine::anyModActive(const ModRow* rows, int count, uint8_t dest) {
+  for (int i = 0; i < count; ++i) {
+    if (rows[i].active() && rows[i].mode == dest) return true;
+  }
+  return false;
+}
+
 bool PhoenixEngine::gateEdge(uint8_t gate_src) const {
   // The reverb can be set to no gate at all, which is not an edge that never
   // comes -- it is a tail that is never closed. Handled where the gate is
@@ -313,6 +322,7 @@ void PhoenixEngine::tickDrums() {
 
 void PhoenixEngine::stageDirt(float* l, float* r) {
   const DirtState& dt = model_.dirt;
+  if (dt.mix <= 0.0f && !anyModActive(dt.mod, kDirtModRows, DIDEST_MIX)) return;
   float drv = dt.drive, cru = dt.crush, dwn = dt.down, dmix = dt.mix;
   float wid = dt.width;
   for (int i = 0; i < kDirtModRows; ++i) {
@@ -347,6 +357,14 @@ void PhoenixEngine::stageDirt(float* l, float* r) {
 
 void PhoenixEngine::stageFx(float* l, float* r) {
   const FxState& fx = model_.fx;
+  // Nothing audible, nothing computed.
+  //
+  // Every stage ran at full cost whatever its mix, which on a desktop is
+  // invisible and on this part is most of the budget: a reverb nobody can hear
+  // was costing exactly as much as one they can. The tail is lost when the mix
+  // goes to zero and starts again from silence when it comes back, which is
+  // the price and is worth it.
+  if (fx.mix <= 0.0f && !anyModActive(fx.mod, kFxModRows, FDEST_MIX)) return;
   float rate = fx.rate, depth = fx.depth, feed = fx.feedback, fmix = fx.mix;
   for (int i = 0; i < kFxModRows; ++i) {
     const ModRow& m = fx.mod[i];
@@ -387,11 +405,19 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
   // of silence. GLITCH and GRAIN are one chain stage for the same reason they
   // are one routing entry: they cannot be on opposite sides of their own
   // buffer.
+  const bool glitch_live =
+      model_.glitch.mix > 0.0f ||
+      anyModActive(model_.glitch.mod, kGlitchModRows, GDEST_MIX);
+  const bool grain_live =
+      model_.grain.mix > 0.0f ||
+      anyModActive(model_.grain.mod, kGrainModRows, GRDEST_MIX);
+  if (!glitch_live && !grain_live) return;
+
   if (!*written) {
     looper_.write(*l, *r);
     *written = true;
   }
-  {
+  if (glitch_live) {
     const GlitchState& gl = model_.glitch;
     float len = gl.len_ms, ch = gl.chance, gmix = gl.mix;
     for (int i = 0; i < kGlitchModRows; ++i) {
@@ -441,7 +467,7 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
       *r = *r * (1.0f - m01) + wr * m01;
     }
   }
-  {
+  if (grain_live) {
     const GrainState& gr = model_.grain;
     float size = gr.size_ms, den = gr.density, spr = gr.spread, gmix = gr.mix;
     float pitch_oct = 0.0f;
@@ -475,6 +501,7 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
 
 void PhoenixEngine::stageDelay(float* l, float* r) {
   const DelayState& dl = model_.delay;
+  if (dl.mix <= 0.0f && !anyModActive(dl.mod, kDelayModRows, DDEST_MIX)) return;
   const float mono = (*l + *r) * 0.5f;
   float octaves = 0.0f, feed = dl.feedback, damp = dl.damp, mix = dl.mix;
   for (int i = 0; i < kDelayModRows; ++i) {
@@ -511,6 +538,7 @@ void PhoenixEngine::stageDelay(float* l, float* r) {
 
 void PhoenixEngine::stageSpace(float* l, float* r) {
   const SpaceState& sp = model_.space;
+  if (sp.mix <= 0.0f && !anyModActive(sp.mod, kSpaceModRows, SPDEST_MIX)) return;
   float size = sp.size, decay = sp.decay, damp = sp.damp, mix = sp.mix;
   for (int i = 0; i < kSpaceModRows; ++i) {
     const ModRow& m = sp.mod[i];

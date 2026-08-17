@@ -49,6 +49,7 @@ class PhoenixEngine {
   void applyParams();
   void publishBus();
   // True if `gate_src` has a rising edge this sample.
+  static bool anyModActive(const ModRow* rows, int count, uint8_t dest);
   bool gateEdge(uint8_t gate_src) const;
   // That source's period in milliseconds, or 0 if it has not pulsed twice yet.
   float gatePeriodMs(uint8_t gate_src) const;
