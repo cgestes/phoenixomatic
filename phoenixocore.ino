@@ -180,6 +180,17 @@ void audioTask(void*) {
     }
     slot = (slot + 1) % kAudioBuffers;
     ++g_block_count;
+
+    // Always, not only when the queue is full.
+    //
+    // Waiting solely on a full queue is a loop that never yields the moment
+    // the engine stops keeping up -- and that is exactly when it must, because
+    // then it is spinning flat out on core 0, the idle task never runs, and
+    // the task watchdog panics about ten seconds in. Which is what it did.
+    //
+    // One tick is a millisecond and a block is eleven, so this leaves an order
+    // of magnitude more room than the audio needs while guaranteeing the yield.
+    vTaskDelay(1);
   }
 }
 
@@ -268,6 +279,9 @@ static void reportLoad() {
   // A block is kBlockSize frames, so its real duration is that over the rate.
   double made_s = static_cast<double>(blocks) * kBlockSize / kSampleRate;
   double load = made_s > 0.0 ? (us / 1e6) / made_s * 100.0 : 0.0;
+  // On the panel as well as the console: this device's USB console has been
+  // unreliable, and a number you cannot read is not a measurement.
+  g_model.cpu_load = static_cast<float>(load);
   Serial.printf("[phx] %4u blocks/s (%.2fx real time)  render %5.1f%% of a core"
                 "  queue-full waits %4u  heap %6u\n",
                 (unsigned)blocks, made_s, load, (unsigned)waits,

@@ -153,6 +153,17 @@ void PhoenixDisplay::drawHeader() {
     hit_dots_hi_ = col - 1;
   }
 
+  // The load, when something measured it. Between the sub-page dots and the
+  // transport, which is the one stretch of the header nothing else claims.
+  if (model_.cpu_load > 0.0f) {
+    char buf[10];
+    int pct = static_cast<int>(model_.cpu_load + 0.5f);
+    snprintf(buf, sizeof(buf), "%d%%", pct > 999 ? 999 : pct);
+    // Red once there is no headroom left: past a hundred the engine is not
+    // keeping up and everything else you hear is a consequence of that.
+    screen_.text(20, kHeaderRow, buf, pct >= 90 ? PEN_ALERT : PEN_FAINT);
+  }
+
   hit_play_ = 26;
   screen_.put(hit_play_, kHeaderRow, model_.playing ? phx_glyphs::kTriRight : '=',
               model_.playing ? PEN_EMBER : PEN_DIM);

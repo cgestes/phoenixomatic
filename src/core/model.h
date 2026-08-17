@@ -1100,6 +1100,11 @@ class PhoenixModel {
   // page warns when a note has gone past Nyquist, and on desktop Nyquist is no
   // longer a constant. Published by the engine, never edited from a page.
   FuncState func[kFuncGens];
+  // What fraction of real time the engine's render is taking, as a
+  // percentage. Published by the platform that knows -- only the hardware
+  // build measures it -- and drawn in the header when it is not zero, because
+  // on a device with no console that is the only place a number can be seen.
+  float cpu_load = 0.0f;
   float sample_rate = static_cast<float>(kSampleRate);
   uint8_t machine_mode = MODE_BENJOLIN;
   float rate_offset = -4.0f;
