@@ -26,6 +26,9 @@ inline float noteToBus(int8_t note) {
 
 PhoenixEngine::PhoenixEngine(PhoenixModel& model, float sample_rate)
     : model_(model) {
+  // Before anything can ask: gateEdge is a table lookup now, and an empty
+  // table is a null dereference rather than a wrong answer.
+  buildGateTable();
   setSampleRate(sample_rate);
 }
 
@@ -163,27 +166,27 @@ bool PhoenixEngine::anyModActive(const ModRow* rows, int count, uint8_t dest) {
   return false;
 }
 
-bool PhoenixEngine::gateEdge(uint8_t gate_src) const {
-  // The reverb can be set to no gate at all, which is not an edge that never
-  // comes -- it is a tail that is never closed. Handled where the gate is
-  // used, not here; this is only asked about real sources.
+void PhoenixEngine::buildGateTable() {
+  gate_table_mode_ = model_.machine_mode;
+  const bool* src[GATE_COUNT];
+  src[GATE_CMP_GT] = &gt_edge_;
+  src[GATE_CMP_LT] = &lt_edge_;
+  src[GATE_CLK] = &clk_edge_;
+  src[GATE_CLK_1] = &clk_div_edge_[0];
+  src[GATE_CLK_2] = &clk_div_edge_[1];
+  src[GATE_OSC1] = &osc_edge_[0];
+  src[GATE_OSC2] = &osc_edge_[1];
+  src[GATE_RUNG_A] = &rung_edge_[0];
+  src[GATE_RUNG_B] = &rung_edge_[1];
   // A gate the current mode does not have never fires, and a module waiting on
-  // one is a module that has silently stopped — a rungler frozen mid-pattern,
+  // one is a module that has silently stopped -- a rungler frozen mid-pattern,
   // a drum that quit, and nothing on the panel to say why. Substituted here
   // rather than rewritten in the model, so the setting survives a trip to
   // BENJOLIN and comes back when you switch out of it.
-  if (gateHidden(gate_src, model_.machine_mode)) gate_src = GATE_CMP_GT;
-  switch (gate_src) {
-    case GATE_CMP_GT: return gt_edge_;
-    case GATE_CMP_LT: return lt_edge_;
-    case GATE_CLK:    return clk_edge_;
-    case GATE_CLK_1:  return clk_div_edge_[0];
-    case GATE_CLK_2:  return clk_div_edge_[1];
-    case GATE_OSC1:   return osc_edge_[0];
-    case GATE_OSC2:   return osc_edge_[1];
-    case GATE_RUNG_A: return rung_edge_[0];
-    case GATE_RUNG_B: return rung_edge_[1];
-    default: return false;
+  for (int g = 0; g < GATE_COUNT; ++g) {
+    const uint8_t gate = static_cast<uint8_t>(g);
+    gate_edge_ptr_[g] = gateHidden(gate, gate_table_mode_) ? src[GATE_CMP_GT]
+                                                          : src[g];
   }
 }
 
@@ -323,6 +326,7 @@ void PhoenixEngine::tickDrums() {
 void PhoenixEngine::stageDirt(float* l, float* r) {
   const DirtState& dt = model_.dirt;
   if (dt.mix <= 0.0f && !anyModActive(dt.mod, kDirtModRows, DIDEST_MIX)) return;
+  if (params_due_) {
   float drv = dt.drive, cru = dt.crush, dwn = dt.down, dmix = dt.mix;
   float wid = dt.width;
   for (int i = 0; i < kDirtModRows; ++i) {
@@ -351,6 +355,7 @@ void PhoenixEngine::stageDirt(float* l, float* r) {
   dirt_.setDownsample(dwn); dirt_.setMix(dmix);
   dirt_r_.setDrive(dr);  dirt_r_.setCrush(cru);
   dirt_r_.setDownsample(dwn); dirt_r_.setMix(dmix);
+  }
   *l = dirt_.process(*l);
   *r = dirt_r_.process(*r);
 }
@@ -365,6 +370,7 @@ void PhoenixEngine::stageFx(float* l, float* r) {
   // goes to zero and starts again from silence when it comes back, which is
   // the price and is worth it.
   if (fx.mix <= 0.0f && !anyModActive(fx.mod, kFxModRows, FDEST_MIX)) return;
+  if (params_due_) {
   float rate = fx.rate, depth = fx.depth, feed = fx.feedback, fmix = fx.mix;
   for (int i = 0; i < kFxModRows; ++i) {
     const ModRow& m = fx.mod[i];
@@ -377,12 +383,7 @@ void PhoenixEngine::stageFx(float* l, float* r) {
       default:          rate += v; break;
     }
   }
-  float m01 = clamp01(fmix);
-  // Skipped entirely when it is off, which is what Fx::process used to do for
-  // itself before the mix moved out here. Not just a saving: a flanger's line
-  // should be cold when you turn it up, not full of whatever went past while
-  // it was down.
-  if (m01 <= 0.0f) return;
+  fx_mix_ = clamp01(fmix);
   // The sweep, locked or free. Same rule as everywhere else: a ratio to the
   // pulse the machine already has, measured rather than assumed.
   float fp = fx.sync.sync ? mainPeriodMs() : 0.0f;
@@ -393,6 +394,13 @@ void PhoenixEngine::stageFx(float* l, float* r) {
   // stereo: Fx::process mixes against the mono it was handed, which was right
   // when nothing upstream of it could be stereo and is not any more.
   fx_.setMix(1.0f);
+  }
+  // Skipped entirely when it is off, which is what Fx::process used to do for
+  // itself before the mix moved out here. Not just a saving: a flanger's line
+  // should be cold when you turn it up, not full of whatever went past while
+  // it was down.
+  const float m01 = fx_mix_;
+  if (m01 <= 0.0f) return;
   float wl = 0.0f, wr = 0.0f;
   fx_.process((*l + *r) * 0.5f, &wl, &wr);
   *l = *l * (1.0f - m01) + wl * m01;
@@ -469,6 +477,7 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
   }
   if (grain_live) {
     const GrainState& gr = model_.grain;
+    if (params_due_) {
     float size = gr.size_ms, den = gr.density, spr = gr.spread, gmix = gr.mix;
     float pitch_oct = 0.0f;
     for (int i = 0; i < kGrainModRows; ++i) {
@@ -491,9 +500,11 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
     looper_.setGrainSize(size);
     looper_.setGrainDensity(den);
     looper_.setGrainSpread(spr);
+    grain_mix_ = clamp01(gmix);
+    }
     float wl, wr;
     looper_.grain(&wl, &wr);
-    float m01 = clamp01(gmix);
+    const float m01 = grain_mix_;
     *l = *l * (1.0f - m01) + wl * m01;
     *r = *r * (1.0f - m01) + wr * m01;
   }
@@ -503,6 +514,7 @@ void PhoenixEngine::stageDelay(float* l, float* r) {
   const DelayState& dl = model_.delay;
   if (dl.mix <= 0.0f && !anyModActive(dl.mod, kDelayModRows, DDEST_MIX)) return;
   const float mono = (*l + *r) * 0.5f;
+  if (params_due_) {
   float octaves = 0.0f, feed = dl.feedback, damp = dl.damp, mix = dl.mix;
   for (int i = 0; i < kDelayModRows; ++i) {
     const ModRow& m = dl.mod[i];
@@ -529,9 +541,11 @@ void PhoenixEngine::stageDelay(float* l, float* r) {
   delay_.setTimeScale(scale);
   delay_.setFeedback(feed);
   delay_.setDamp(damp);
+  delay_mix_ = clamp01(mix);
+  }
   float wl = 0.0f, wr = 0.0f;
   delay_.process(mono, &wl, &wr);
-  float m01 = clamp01(mix);
+  const float m01 = delay_mix_;
   *l = *l * (1.0f - m01) + wl * m01;
   *r = *r * (1.0f - m01) + wr * m01;
 }
@@ -539,6 +553,7 @@ void PhoenixEngine::stageDelay(float* l, float* r) {
 void PhoenixEngine::stageSpace(float* l, float* r) {
   const SpaceState& sp = model_.space;
   if (sp.mix <= 0.0f && !anyModActive(sp.mod, kSpaceModRows, SPDEST_MIX)) return;
+  if (params_due_) {
   float size = sp.size, decay = sp.decay, damp = sp.damp, mix = sp.mix;
   for (int i = 0; i < kSpaceModRows; ++i) {
     const ModRow& m = sp.mod[i];
@@ -554,6 +569,8 @@ void PhoenixEngine::stageSpace(float* l, float* r) {
   space_.setSize(size);
   space_.setDecay(decay);
   space_.setDamp(damp);
+  space_mix_ = clamp01(mix);
+  }
   // A gate source is an instant, not a duration, so IRON holds it open for a
   // fixed window -- otherwise the tail would be shut before it started.
   //
@@ -567,13 +584,14 @@ void PhoenixEngine::stageSpace(float* l, float* r) {
                  &wl, &wr);
   if (edge) space_gate_hold_ = gate_hold_samples_;
   else if (space_gate_hold_ > 0) --space_gate_hold_;
-  float m01 = clamp01(mix);
+  const float m01 = space_mix_;
   *l = *l * (1.0f - m01) + wl * m01;
   *r = *r * (1.0f - m01) + wr * m01;
 }
 
 void PhoenixEngine::render(int16_t* out, size_t frames) {
   applyParams();
+  if (gate_table_mode_ != model_.machine_mode) buildGateTable();
 
   const bool running = model_.playing;
   const float master = model_.master;
@@ -585,14 +603,14 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
       continue;
     }
 
-#if defined(PHX_ONLY_OSC1)
-    // A floor measurement, not a feature. Everything except one oscillator is
-    // skipped, so the number on the panel is what a single voice and the audio
-    // plumbing cost on their own -- which is the one figure that says whether
-    // the rest is worth optimising or whether the part is simply too small.
-    //
-    // Delete this block, and the define in the sketch, once it has answered
-    // that. It is not a mode and it must not become one.
+    // Effect coefficients recompute on one sample in kParamStride; see there.
+    params_due_ = --param_countdown_ <= 0;
+    if (params_due_) param_countdown_ = kParamStride;
+
+#if PHX_TEST_LEVEL == 1
+    // One oscillator and the plumbing, nothing else. Measured at 17%, which is
+    // what says the rest is worth optimising rather than the part being too
+    // small for the job.
     {
       float v = osc_[0].process(nullptr, 0);
       int16_t s16 = static_cast<int16_t>(clamp1(v) * 12000.0f);
@@ -614,6 +632,7 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
     // Every gate's period, before anything asks for one.
     measureGates();
 
+#if PHX_TEST_LEVEL != 2
     // --- function generators -----------------------------------------------
     // Before the bus is published, because everything downstream reads them
     // from it this sample rather than the last one.
@@ -676,8 +695,11 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
       }
     }
 
+#endif
+
     publishBus();
 
+#if PHX_TEST_LEVEL != 2
     // --- sequencer CV ------------------------------------------------------
     for (int v = 0; v < 2; ++v) {
       const Seq& s = model_.seq[v];
@@ -714,6 +736,8 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
       // rather than pinning as soon as RANGE opens up.
       model_.seq[v].out = clamp1(noteToBus(note)) * 0.5f + 0.5f;
     }
+
+#endif
 
     // --- oscillators -------------------------------------------------------
     // Both read the bus published above, so cross-modulation sees the other
@@ -834,12 +858,25 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
       stage[route(PhoenixModel::INST_COMP)] += comp_out_ * model_.comp.level * 0.22f;
     }
 
+#if PHX_TEST_LEVEL == 2
+    // The basic Benjolin and nothing else: two oscillators cross-modulating
+    // through the bus, the rungler, and the comparator they clock. No filter,
+    // no drums, no effects -- the next floor up from level 1.
+    {
+      int16_t s16 = static_cast<int16_t>(clamp1(comp_out_) * 12000.0f);
+      out[n * kChannels] = s16;
+      out[n * kChannels + 1] = s16;
+      continue;
+    }
+#endif
+
     // --- filter ------------------------------------------------------------
     // The Benjolin runs its PWM through a resonant filter swept by the
     // rungler, and that is where its voice comes from. Cutoff and resonance
     // are both CV destinations, so the bank decides which each row drives.
     {
       const FilterState& f = model_.filter;
+      if (params_due_) {
       float octaves = 0.0f;
       float res_mod = 0.0f;
       float field_mod = 0.0f;
@@ -873,6 +910,7 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
         m %= FILT_MODE_COUNT;
         if (m < 0) m += FILT_MODE_COUNT;
         filter_.setMode(static_cast<uint8_t>(m));
+      }
       }
 
       float in = 0.0f;

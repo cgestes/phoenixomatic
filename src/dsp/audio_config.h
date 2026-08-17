@@ -46,6 +46,24 @@ inline constexpr int atMaxRate(int samples_at_22050) {
       22050);
 }
 
+// Floor measurements, not features. The engine renders only part of itself so
+// the load figure on the panel says what one layer costs on its own:
+//
+//   1  one oscillator and the audio plumbing
+//   2  the basic Benjolin -- two oscillators cross-modulating, the runglers,
+//      and the comparator; no filter, no drums, no effects
+//
+// Set from the build line, never from a source file: a define in the sketch
+// reaches only the sketch, and every other file is its own translation unit.
+//
+//   arduino-cli compile --build-property compiler.cpp.extra_flags=-DPHX_TEST_LEVEL=2
+//
+// Delete this, and the blocks in phoenix_engine.cpp, once they have answered
+// the question. They are not modes and must not become modes.
+#if !defined(PHX_TEST_LEVEL)
+#define PHX_TEST_LEVEL 0
+#endif
+
 // Interleaved stereo. The Cardputer's speaker is mono but its headphone jack
 // is not, and DELAY and SPACE are the only things on the machine that make the
 // channels differ. Named because the frames-versus-samples contract otherwise
@@ -55,6 +73,25 @@ inline constexpr size_t kBlockSize = 256;
 
 // Chaos cores are slow by nature; running them every sample would be waste.
 inline constexpr int kChaosStride = 16;
+
+// Effect coefficients are control-rate, not audio-rate.
+//
+// Every modulated parameter used to be summed and pushed into its DSP object
+// once a sample. The objects early-out on an unchanged value, which is why a
+// still patch is cheap -- but a modulated one changes every sample, so the
+// early-out never fires and the recompute runs in full: a bilinear tangent for
+// a filter corner, a pointer rewind for a reverb size. Profiled on the desktop
+// with every row live, that was 13.3% of the render, more than any single DSP
+// block except the reverb itself.
+//
+// Eight samples is 2.8 kHz of control rate at 22050 -- far above anything an
+// ear hears as a parameter moving, and far below what it costs to recompute
+// coefficients for each one. Audio-rate modulation is unaffected: FM, PM and
+// AM go through the oscillator's own per-sample path, not through setters.
+#if !defined(PHX_PARAM_STRIDE)
+#define PHX_PARAM_STRIDE 8
+#endif
+inline constexpr int kParamStride = PHX_PARAM_STRIDE;
 
 // Control decisions (sequencer advance, fate, drum triggers) land on exact
 // sample boundaries rather than block boundaries, so a 16th at 120bpm is not

@@ -1,0 +1,151 @@
+# Working notes
+
+Durable things that were expensive to learn. `docs/DESIGN.md` says what the
+instrument is; this says how to work on it without repeating measurements.
+
+## Profiling
+
+The device number (`model.cpu_load`, drawn in the header) says *whether* there
+is a problem. It cannot say where. For that, profile on the desktop:
+
+```sh
+S=<scratchpad>
+$S/benchbuild.sh $S/bench.cpp $S/bench      # -O2 -g -fno-omit-frame-pointer
+$S/bench 3000 22050 full > /dev/null &      # long enough to sample
+sample $(pgrep -n bench) 20 1 -file $S/prof.txt
+```
+
+`bench.cpp` is a headless render loop — no SDL, no UI, no window — so
+everything on the stack is DSP. Three patch arguments:
+
+- `boot` — the default patch. Most effects sit at zero mix and skip themselves,
+  so this profiles the parts that are already free.
+- `full` — every stage wet, every modulation row live. The worst case, and the
+  one to optimise against.
+- `fx` — effects modulated, oscillators left alone, so the source is
+  deterministic and two builds can be compared sample for sample.
+
+`BENCH_DUMP=<file>` writes the raw render; `BENCH_STAGE=<name>` restricts `fx`
+mode to one stage. Comparing two builds' dumps is how a change is shown to be
+sound-neutral rather than asserted to be.
+
+### The desktop profile under-reports transcendentals
+
+Apple Silicon does `sinf`/`exp2f`/`tanhf` in a handful of cycles. The ESP32-S3
+has an FPU but no hardware transcendentals, so each is a soft library call
+costing tens of cycles. **Structure transfers; transcendental weighting does
+not.** A function that is 2% here can be 20% there.
+
+Corollary, found by the user rather than by me: on the device, changing the
+oscillator waveform between SIN and SQR barely moved the load — because
+`OscVoice::process` called `exp2` unconditionally every sample regardless of
+waveform, so picking SQR saved one library call out of two.
+
+`~/src/miniacid` — the sibling project on the same hardware — calls `sinf`,
+`tanhf` and `expf` freely per sample in every drum voice and runs fine. So
+transcendentals are affordable at this scale; they are not the first thing to
+attack.
+
+### Chaos defeats sample-for-sample comparison
+
+Two oscillators cross-modulating through the bus is a chaotic system in the
+literal sense. Any change, however benign, diverges exponentially: comparing
+two builds over 20 s in `full` mode showed the difference *larger than the
+signal*, which means nothing at all. Use `fx` mode, where the source is
+deterministic, or compare statistics over short windows.
+
+### Watch for the test measuring a clamp
+
+This has now cost three separate investigations:
+
+- VOWEL's formants read 24% low because the sweep found the lowest
+  *saturating* frequency, not a peak.
+- A filter test reported "no difference" because eight modulation rows drove
+  the cutoff so far past its ceiling that it sat pinned — a pinned parameter is
+  the same number every sample whatever else changes.
+- A modulation-rate comparison read as bit-identical because `kChaosStride` is
+  16 and `kParamStride` is 8: 8 divides 16, so both builds sampled the
+  identical value sequence.
+
+When a measurement comes back as *exactly* zero difference, suspect the test.
+
+## Performance findings
+
+Measured with `sample` over `bench full`, 16667 stack samples.
+
+### Parameter setters were 13.3% of the render
+
+Every modulated parameter was summed and pushed into its DSP object once a
+sample. The objects early-out on an unchanged value, which is why a still patch
+is cheap — but a modulated parameter changes every sample, so the early-out
+never fires and the full recompute runs: a bilinear tangent for a filter
+corner, a pointer rewind for a reverb size.
+
+Fixed with `kParamStride` (`audio_config.h`), the same idea as `kChaosStride`
+and as miniacid's `MINIACID_AUTOMATION_SAMPLE_STRIDE`, which is set to 255.
+Ours is 8 — 2.8 kHz of control rate at 22050. Setters fell to **3.2%**.
+
+Override with `-DPHX_PARAM_STRIDE=n` to compare against audio rate.
+
+**The trade, measured.** Striding is transparent for slow modulation and is
+not for audio-rate modulation, because it aliases the modulator:
+
+| stage | slow (chaos) source | audio-rate source |
+|---|---|---|
+| DIRT | −22.5 dB | −26.4 dB |
+| FX | −55.4 dB | −33.3 dB |
+| DELAY | −32.8 dB | −5.7 dB |
+| SPACE | −34.4 dB | −1.8 dB |
+| GRAIN | −70.3 dB | −4.5 dB |
+
+(error relative to the stride-1 render). The three that suffer are the ones
+whose parameter is a *position* — a delay time, a reverb size, a grain pitch —
+where holding the value for eight samples is a step in a read pointer rather
+than a slightly stale coefficient. Patching an oscillator into a delay time is
+a normal thing to do on this machine, so this is a real cost, accepted because
+the device does not run otherwise. If it needs fixing properly, the answer is
+to interpolate those positions across the stride, not to shorten it.
+
+### gateEdge was 4.7%
+
+`measureGates()` asks it once per gate source per sample — ten calls — and each
+one ran `gateHidden(src, machine_mode)` and then a nine-way switch to read a
+bool already sitting in a member. Replaced with a pointer table built once per
+machine mode (`buildGateTable`), with the hidden-gate substitution folded in.
+The read stays live, so a source computed later in the sample still reports
+this sample's value. Now **0%** — inlined away entirely.
+
+### Skipping fully-dry stages is worth most of the boot patch
+
+`if (fx.mix <= 0.0f && !anyModActive(...)) return;` at the top of each stage is
+why `boot` costs half of `full`. The price is that a tail is lost when the mix
+reaches zero and starts from silence when it comes back.
+
+## Device
+
+- `arduino-cli` needs the sketch to be `<dirname>.ino` — hence `phoenixocore.ino`.
+- **The USB console only appears after a manual reset following each flash.**
+- A `#define` in the `.ino` reaches only the `.ino`. Every other file is its own
+  translation unit. Pass build-wide defines with
+  `--build-property "compiler.cpp.extra_flags=-DFOO"`; if the flash size does
+  not change, the define did not take.
+- The audio task must yield unconditionally. Yielding only when the output
+  queue is full starves the idle task whenever the engine cannot keep up —
+  which is exactly when it cannot keep up — and the watchdog panics.
+- MI-CLOUD and MI-RINGS are compiled out under `PHX_EMBEDDED`; there is no
+  portable way for a sketch to add the `stmlib` include path.
+
+### Floor measurements
+
+`PHX_TEST_LEVEL` (`audio_config.h`) renders only part of the engine so the
+panel number says what one layer costs alone. Temporary — delete it and the
+blocks in `phoenix_engine.cpp` once they have answered the question.
+
+| level | | load |
+|---|---|---|
+| 1 | one oscillator and the audio plumbing | 17% |
+| 2 | + OSC2, runglers, comparator, cross-mod bus | 40% |
+
+miniacid's `MINIACID_PERF_TEST_DISABLE_*` switches are a better shape than this
+ladder: orthogonal per-subsystem switches let you bisect instead of only
+stepping up. Worth adopting if this comes back.

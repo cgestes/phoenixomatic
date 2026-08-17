@@ -50,7 +50,16 @@ class PhoenixEngine {
   void publishBus();
   // True if `gate_src` has a rising edge this sample.
   static bool anyModActive(const ModRow* rows, int count, uint8_t dest);
-  bool gateEdge(uint8_t gate_src) const;
+  // One indirect load. measureGates alone asks ten times a sample, and every
+  // ask used to run the mode's hidden-gate substitution and then a nine-way
+  // switch to read a bool already sitting in a member -- 4.7% of the render,
+  // measured. The table folds the substitution in and is rebuilt only when the
+  // machine mode changes; the read stays live, so a source computed later in
+  // the sample still reports this sample's value rather than the last one's.
+  bool gateEdge(uint8_t gate_src) const {
+    return gate_src < GATE_COUNT ? *gate_edge_ptr_[gate_src] : false;
+  }
+  void buildGateTable();
   // That source's period in milliseconds, or 0 if it has not pulsed twice yet.
   float gatePeriodMs(uint8_t gate_src) const;
   // The pulse to lock to when a module has no gate of its own: the clock where
@@ -119,6 +128,19 @@ class PhoenixEngine {
   float bus_[SRC_COUNT] = {0};
 
   int chaos_countdown_ = 0;
+
+  // See kParamStride. True on the samples that recompute effect coefficients;
+  // the mixes each stage needs on every sample are cached across the gap.
+  bool params_due_ = true;
+  int param_countdown_ = 0;
+  float fx_mix_ = 0.0f;
+  float delay_mix_ = 0.0f;
+  float space_mix_ = 0.0f;
+  float grain_mix_ = 0.0f;
+
+  // See gateEdge. Pointers into the edge flags below, indexed by GateSource.
+  const bool* gate_edge_ptr_[GATE_COUNT] = {};
+  uint8_t gate_table_mode_ = 0xFF;
 
   // Comparator — the time base.
   bool comp_gt_ = false;
