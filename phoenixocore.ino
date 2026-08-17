@@ -7,6 +7,12 @@
 #include <freertos/task.h>
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
+
+// PHX_ONLY_OSC1 is a temporary floor measurement -- one oscillator and nothing
+// else. It has to come from the command line, not from here: a define in the
+// .ino reaches only the .ino, and every other file is its own translation
+// unit, so putting it here builds the whole machine and looks like it worked.
+//   arduino-cli compile --build-property compiler.cpp.extra_flags=-DPHX_ONLY_OSC1
 #include <new>
 
 // M5Cardputer exposes these HID values as global macros. The UI uses the same

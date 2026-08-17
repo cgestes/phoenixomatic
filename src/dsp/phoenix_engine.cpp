@@ -585,6 +585,23 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
       continue;
     }
 
+#if defined(PHX_ONLY_OSC1)
+    // A floor measurement, not a feature. Everything except one oscillator is
+    // skipped, so the number on the panel is what a single voice and the audio
+    // plumbing cost on their own -- which is the one figure that says whether
+    // the rest is worth optimising or whether the part is simply too small.
+    //
+    // Delete this block, and the define in the sketch, once it has answered
+    // that. It is not a mode and it must not become one.
+    {
+      float v = osc_[0].process(nullptr, 0);
+      int16_t s16 = static_cast<int16_t>(clamp1(v) * 12000.0f);
+      out[n * kChannels] = s16;
+      out[n * kChannels + 1] = s16;
+      continue;
+    }
+#endif
+
     // --- chaos, at a fraction of the sample rate ---------------------------
     if (--chaos_countdown_ <= 0) {
       chaos_countdown_ = kChaosStride;
