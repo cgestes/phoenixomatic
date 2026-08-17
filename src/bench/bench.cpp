@@ -212,6 +212,36 @@ bool benchNoRoom(Runner& r, const char* group, const char* name, const void* p) 
   return true;
 }
 
+}  // namespace
+
+// The render loop's glue, timed piece by piece.
+//
+// About 70% of the boot patch is not any DSP unit -- units running at boot sum
+// to roughly 2900 cycles against a measured 10386 -- and until now that gap was
+// one undifferentiated number. Every guess at what is inside it has been
+// wrong at least once, so these are measured instead.
+//
+// tickSequencers and tickDrums early-out when there is no edge this sample,
+// which is what happens on nearly every sample, so what is timed here is the
+// path that actually runs rather than the rare one.
+struct EngineGlueBench {
+  static void run(Runner& r, PhoenixEngine& e) {
+    r.run("glue", "publishBus", [](int) { g_engine->publishBus(); return 1.0f; });
+    r.run("glue", "measureGates", [](int) { g_engine->measureGates(); return 1.0f; });
+    r.run("glue", "tickClock", [](int) { g_engine->tickClock(); return 1.0f; });
+    r.run("glue", "tickSequencers", [](int) { g_engine->tickSequencers(); return 1.0f; });
+    r.run("glue", "tickDrums", [](int) { g_engine->tickDrums(); return 1.0f; });
+    // Once per block, not once per sample, so its cost is spread over
+    // kBlockSize -- reported per sample like everything else, or it looks
+    // like the biggest item in the loop when it is one of the smallest.
+    r.run("glue", "applyParams", [](int) { g_engine->applyParams(); return 1.0f; },
+          kBlockSize);
+    (void)e;
+  }
+};
+
+namespace {
+
 // --- the units --------------------------------------------------------------
 
 void benchPrimitives(Runner& r) {
@@ -461,6 +491,9 @@ void benchEngine(Runner& r) {
   model.space.mix = 1.0f;
   model.delay.mix = 1.0f;
   model.fx.mix = 1.0f;
+  // Before the wet configuration changes what the glue has to do.
+  EngineGlueBench::run(r, *g_engine);
+
   r.run("engine", "all stages wet",
         [](int) { g_engine->render(buf, kBlockSize); return 1.0f; }, kBlockSize,
         r.engineBlocks());

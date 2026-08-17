@@ -45,6 +45,13 @@ class PhoenixEngine {
   // is the one thing that really needs two channels.
   void render(int16_t* out, size_t frames);
 
+  // The bench times the render loop's glue piece by piece, and those pieces
+  // are private because nothing but render() should call them. One named
+  // friend lets a temporary thing reach in without opening the class to
+  // everything else. Unconditional rather than behind PHX_BENCH so the desktop
+  // build gets the same rows; deletes with the rest of src/bench/.
+  friend struct EngineGlueBench;
+
  private:
   void applyParams();
   void publishBus();
