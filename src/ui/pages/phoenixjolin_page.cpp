@@ -126,7 +126,7 @@ class PhoenixjolinPage : public IPage {
     scr.text(2, 13, model_.playing ? "PLAYING" : "STOPPED",
              model_.playing ? PEN_EMBER : PEN_DIM, mbg);
     scr.text(11, 13, "SPACE", PEN_FAINT, mbg);
-    scr.text(19, 13, "ALT+A..G mode", PEN_FAINT, mbg);
+    scr.text(19, 13, "ALT+ASDFH mode", PEN_FAINT, mbg);
   }
 
   void setCursor(int row, int field) override { nav_.setCursor(row, field); }

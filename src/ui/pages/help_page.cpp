@@ -42,7 +42,7 @@ class HelpPage : public IPage {
       {"G",           "go / stop"},
       {"[  ]",        "previous / next screen"},
       {"CMD+1 - 9",   "jump to a screen"},
-      {"ALT+A..G",    "pick a machine"},
+      {"ALT+ASDFH",   "pick a machine"},
       {"CTRL+UP/DN",  "sub-page"},
       {"1 - 8",       "mute an instrument"},
       {"-  =  ESC",   "all / none / invert"},
