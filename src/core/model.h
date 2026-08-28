@@ -604,7 +604,7 @@ struct Comparator {
 // want, and a divider can always make it slower where a multiplier would have
 // to be invented to make it faster.
 inline constexpr float kBpmMin = 20.0f;
-inline constexpr float kBpmMax = 300.0f;
+inline constexpr float kBpmMax = 3000.0f;
 inline constexpr int kClockDivMax = 64;
 inline constexpr int kClockDividers = 2;
 

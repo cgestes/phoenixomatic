@@ -133,7 +133,7 @@ class ClockPage : public IPage {
     int dir = ev.code == KEY_RIGHT ? 1 : -1;
     if (nav_.row() == kBpmRow) {
       // Whole BPM on a press, tenths with SHIFT: the coarse step has to be
-      // usable across 280 of them, and the fine one has to reach a tempo you
+      // usable across 2980 of them, and the fine one has to reach a tempo you
       // are matching by ear.
       // A tenth of a BPM to match a tempo by ear, one to move, five to travel.
       setBpm(model_.clock.bpm + static_cast<float>(dir) * stepScale(ev.step));
