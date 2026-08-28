@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 
 #if __has_include(<SDL2/SDL.h>)
 #include <SDL2/SDL.h>
@@ -308,9 +309,20 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  PhoenixModel model;
-  PhoenixDisplay ui(gfx, model);
-  PhoenixEngine engine(model, static_cast<float>(rate_hz));
+  // On the heap, not the stack: the engine is sized for kMaxSampleRate and
+  // is close to a megabyte on desktop and web. The wasm stack is 256 KB
+  // (STACK_SIZE in the Makefile), and a stack overflow there is not a clean
+  // crash but "memory access out of bounds" from the first store that lands
+  // below zero -- which was the web build showing a black canvas with the
+  // status reading "running". Native only survived because macOS gives the
+  // main thread eight megabytes.
+  auto model_ptr = std::make_unique<PhoenixModel>();
+  PhoenixModel& model = *model_ptr;
+  auto ui_ptr = std::make_unique<PhoenixDisplay>(gfx, model);
+  PhoenixDisplay& ui = *ui_ptr;
+  auto engine_ptr =
+      std::make_unique<PhoenixEngine>(model, static_cast<float>(rate_hz));
+  PhoenixEngine& engine = *engine_ptr;
 
   // Screenshot mode stays silent — it runs faster than real time.
   SdlAudio audio;
