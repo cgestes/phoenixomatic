@@ -9,7 +9,7 @@
 // Every field here is a field the bigger modes already have. Nothing new is
 // stored and no DSP knows this page exists:
 //
-//   FREQ     osc[v].div / .mult      the ratio, shown as the pitch it lands on
+//   FREQ     osc[v].div / .mult / .dtune   a frequency in Hz, stepped in cents
 //   RUNGLER  osc[v].mod[0].amount    CHAOS-A, which in this mode is the rungler
 //   CROSS    osc[v].mod[3].amount    the *other* oscillator
 //   STEPS    chaos[0].steps          8, 16 or 32
@@ -64,21 +64,6 @@ constexpr Ratio kRatios[] = {
 };
 constexpr int kRatioCount = static_cast<int>(sizeof(kRatios) / sizeof(kRatios[0]));
 
-int ratioIndexOf(const Osc& o) {
-  // Nearest by the frequency it produces, so a ratio set on another page still
-  // lands the cursor somewhere sensible rather than at zero.
-  float want = static_cast<float>(clampRatioTerm(o.mult)) /
-               static_cast<float>(clampRatioTerm(o.div));
-  int best = 0;
-  float best_d = 1e9f;
-  for (int i = 0; i < kRatioCount; ++i) {
-    float r = static_cast<float>(kRatios[i].mult) / static_cast<float>(kRatios[i].div);
-    float d = std::fabs(std::log2(r) - std::log2(want));
-    if (d < best_d) { best_d = d; best = i; }
-  }
-  return best;
-}
-
 class ClassicPage : public IPage {
  public:
   explicit ClassicPage(PhoenixModel& m) : model_(m) { nav_.configure(kFields, kRows); }
@@ -101,12 +86,14 @@ class ClassicPage : public IPage {
       if (rf) scr.highlight(1, y, kScreenCols - 2, PEN_PANEL);
 
       scr.textf(2, y, v == 0 ? PEN_EMBER : PEN_HOT, "OSC-%d", v + 1);
+      // A frequency, as the panel has: the ratio and detune underneath are
+      // how the model stores it, but a knob marked FREQ should read in Hz.
+      float hz = oscHz(o, model_.rate_offset);
       char buf[16];
-      snprintf(buf, sizeof(buf), "%d/%d", o.mult, o.div);
+      snprintf(buf, sizeof(buf), "%.0fHz", static_cast<double>(hz));
       drawField(scr, 9, y, row, 0, buf, PEN_BRIGHT, nav_.at(row, 0), bg);
-      // What that ratio actually sounds like, which is the thing a frequency
-      // knob is supposed to tell you.
-      scr.textf(14, y, PEN_FAINT, "%5.0fHz", static_cast<double>(oscHz(o, model_.rate_offset)));
+      NoteRead nr = noteFor(hz);
+      scr.textf(17, y, PEN_FAINT, "%s%d", nr.name, nr.octave);
 
       drawFieldF(scr, 22, y, row, 1, PEN_COOL, nav_.at(row, 1), bg, "%+d",
                  static_cast<int>(o.mod[0].amount * 100.0f));
@@ -192,8 +179,10 @@ class ClassicPage : public IPage {
     if (nav_.row() == kOsc1Row || nav_.row() == kOsc2Row) {
       const Osc& o = model_.osc[nav_.row()];
       if (nav_.field() == 0) {
-        return withRow(ParamHint{HINT_RATIO, static_cast<float>(o.div),
-                                 static_cast<float>(o.mult)}, here);
+        // Against the root, the way RATE draws: a frequency is an interval
+        // from somewhere, and C4 is the somewhere.
+        return withRow(ParamHint{HINT_INTERVAL,
+                                 oscHz(o, model_.rate_offset) / kRootHz}, here);
       }
       return ParamHint{};   // a depth draws its own track already
     }
@@ -227,7 +216,7 @@ class ClassicPage : public IPage {
 
     if (nav_.row() == kOsc1Row || nav_.row() == kOsc2Row) {
       Osc& o = model_.osc[nav_.row()];
-      if (nav_.field() == 0) { stepRatio(o, dir, ev.step); return true; }
+      if (nav_.field() == 0) { stepPitch(o, dir, ev.step); return true; }
       adjustBipolar(&o.mod[nav_.field() == 1 ? 0 : 3].amount, dir, ev.step);
       return true;
     }
@@ -273,7 +262,7 @@ class ClassicPage : public IPage {
   void randomizeField() override {
     if (nav_.row() == kOsc1Row || nav_.row() == kOsc2Row) {
       Osc& o = model_.osc[nav_.row()];
-      if (nav_.field() == 0) setRatio(o, static_cast<int>(model_.random() % kRatioCount));
+      if (nav_.field() == 0) setPitchCents(o, bi(-kPitchSpan, kPitchSpan));
       else o.mod[nav_.field() == 1 ? 0 : 3].amount = model_.randomUnit() * 2.0f - 1.0f;
       return;
     }
@@ -314,18 +303,46 @@ class ClassicPage : public IPage {
     return h;
   }
 
-  void setRatio(Osc& o, int i) {
-    if (i < 0) i = 0;
-    if (i >= kRatioCount) i = kRatioCount - 1;
-    o.div = kRatios[i].div;
-    o.mult = kRatios[i].mult;
+  // The pitch as one number: cents from the root, ratio and detune folded
+  // together. Twelve octaves in all, 1/64 to 64/1, which is what the table
+  // spans.
+  static constexpr float kPitchSpan = 7200.0f;
+
+  static float pitchCents(const Osc& o) {
+    float ratio = static_cast<float>(clampRatioTerm(o.mult)) /
+                  static_cast<float>(clampRatioTerm(o.div));
+    return 1200.0f * std::log2(ratio) + static_cast<float>(o.dtune);
   }
 
-  void stepRatio(Osc& o, int dir, StepSize step) {
-    // Fine walks one ratio, big jumps four — the table is ordered by pitch, so
-    // a jump is a jump in pitch rather than in whatever the arithmetic does.
-    setRatio(o, ratioIndexOf(o) + dir * stepInt(1, step));
+  // Store a pitch as the nearest ratio in the table plus the cents left over,
+  // so what the OSC page shows for this voice stays a ratio and a detune
+  // rather than an arbitrary number. The detune can exceed the OSC page's own
+  // +-100 where the table has a gap; the engine does not mind and that page
+  // clamps it the first time it is touched there.
+  void setPitchCents(Osc& o, float cents) {
+    if (cents < -kPitchSpan) cents = -kPitchSpan;
+    if (cents > kPitchSpan) cents = kPitchSpan;
+    int best = 0;
+    float best_err = 1e9f;
+    for (int i = 0; i < kRatioCount; ++i) {
+      float rc = 1200.0f * std::log2(static_cast<float>(kRatios[i].mult) /
+                                     static_cast<float>(kRatios[i].div));
+      float err = std::fabs(cents - rc);
+      if (err < best_err) { best_err = err; best = i; }
+    }
+    o.div = kRatios[best].div;
+    o.mult = kRatios[best].mult;
+    float rc = 1200.0f * std::log2(static_cast<float>(o.mult) / static_cast<float>(o.div));
+    o.dtune = static_cast<int>(std::lround(cents - rc));
   }
+
+  // Ten cents to tune by ear, a semitone to move, an octave to travel.
+  void stepPitch(Osc& o, int dir, StepSize step) {
+    float c = step == STEP_FINE ? 10.0f : (step == STEP_SUPER ? 1200.0f : 100.0f);
+    setPitchCents(o, pitchCents(o) + static_cast<float>(dir) * c);
+  }
+
+  float bi(float lo, float hi) { return lo + model_.randomUnit() * (hi - lo); }
 
   // Where along its range to put the focused field, named rather than passed
   // as a number. It used to take the value itself, which quietly assumed every
@@ -345,11 +362,9 @@ class ClassicPage : public IPage {
     if (nav_.row() == kOsc1Row || nav_.row() == kOsc2Row) {
       Osc& o = model_.osc[nav_.row()];
       if (nav_.field() == 0) {
-        // The table is ordered by pitch, so its ends and middle are the
-        // lowest, highest and middle note it offers.
-        setRatio(o, p == PLACE_MIN ? 0
-                  : p == PLACE_MAX ? kRatioCount - 1
-                                   : kRatioCount / 2);
+        // Six octaves either side of the root, and the root in the middle.
+        setPitchCents(o, p == PLACE_MIN ? -kPitchSpan
+                        : p == PLACE_MAX ? kPitchSpan : 0.0f);
       } else {
         o.mod[nav_.field() == 1 ? 0 : 3].amount = bipolar(p);
       }

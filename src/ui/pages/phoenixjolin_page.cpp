@@ -28,7 +28,7 @@ enum Element : uint8_t {
   EL_RUNGLER = 0, EL_OSC1, EL_OSC1_MODS, EL_OSC2, EL_OSC2_MODS,
   EL_COMP, EL_FILTER, EL_FILTER_MODS, EL_COUNT
 };
-constexpr int kModeRow = EL_COUNT;
+constexpr int kRateRow = EL_COUNT;   // RATE, and play/stop on SPACE
 constexpr int kRows = EL_COUNT + 1;
 constexpr uint8_t kFields[] = {1, 1, 1, 1, 1, 1, 1, 1, 1};
 
@@ -120,13 +120,19 @@ class PhoenixjolinPage : public IPage {
     // The transport row. It was the MODE row; the mode moved to a key, but
     // the row stays because on a one-page mode it is the only play/stop there
     // is, and a navigable row that draws nothing is worse than either.
-    bool mr = nav_.atRow(kModeRow);
+    // RATE sweeps both oscillators together, so the pattern you rolled keeps
+    // its shape while the whole thing goes up or down. It is the one control
+    // here that is a knob rather than a dice, and it shares its row with
+    // play/stop, which SPACE does on this row.
+    bool mr = nav_.atRow(kRateRow);
     uint8_t mbg = rowBg(mr);
     if (mr) scr.highlight(1, 13, kScreenCols - 2, PEN_PANEL);
     scr.text(2, 13, model_.playing ? "PLAYING" : "STOPPED",
              model_.playing ? PEN_EMBER : PEN_DIM, mbg);
-    scr.text(11, 13, "SPACE", PEN_FAINT, mbg);
-    scr.text(19, 13, "ALT+A..G mode", PEN_FAINT, mbg);
+    scr.text(10, 13, "RATE", PEN_DIM, mbg);
+    drawFieldF(scr, 15, 13, kRateRow, 0, PEN_HOT, nav_.at(kRateRow, 0), mbg,
+               "%+.2f", static_cast<double>(model_.rate_offset));
+    scr.text(23, 13, "ALT+A..G mode", PEN_FAINT, mbg);
   }
 
   void setCursor(int row, int field) override { nav_.setCursor(row, field); }
@@ -138,8 +144,8 @@ class PhoenixjolinPage : public IPage {
     if (ev.code != KEY_LEFT && ev.code != KEY_RIGHT) return false;
     // Left and right on a row roll it too, so a mouse drag and the step pairs
     // do the obvious thing rather than nothing at all.
-    if (nav_.row() == kModeRow) {
-      stepMode(ev.code == KEY_RIGHT ? 1 : -1);
+    if (nav_.row() == kRateRow) {
+      model_.adjustRate((ev.code == KEY_RIGHT ? 1 : -1) * stepInt(4, ev.step));
       return true;
     }
     if (ev.code == KEY_RIGHT) roll(static_cast<Element>(nav_.row()));
@@ -161,7 +167,7 @@ class PhoenixjolinPage : public IPage {
 
   // R is the whole point of this page.
   void randomizeField() override {
-    if (nav_.row() == kModeRow) return;   // rolling into another mode is a trap
+    if (nav_.row() == kRateRow) return;   // RATE is a knob, not a dice
     roll(static_cast<Element>(nav_.row()));
   }
   void randomizeRow() override { randomizeField(); }
@@ -171,11 +177,19 @@ class PhoenixjolinPage : public IPage {
 
   // O puts an element back. I and P are the two ends of the same idea: nothing
   // at all, or as far as this page will take it.
-  void zeroField() override { if (nav_.row() < EL_COUNT) reset(static_cast<Element>(nav_.row())); }
+  // On RATE they are the ends HOME gives it: seven octaves down, no
+  // transposition, and the ceiling adjustRate clamps to.
+  void zeroField() override {
+    if (nav_.row() == kRateRow) model_.rate_offset = 0.0f;
+    else reset(static_cast<Element>(nav_.row()));
+  }
   void midField() override { zeroField(); }
-  void minField() override { zeroField(); }
+  void minField() override {
+    if (nav_.row() == kRateRow) model_.rate_offset = -7.0f;
+    else zeroField();
+  }
   void maxField() override {
-    if (nav_.row() >= EL_COUNT) return;
+    if (nav_.row() == kRateRow) { model_.rate_offset = 6.0f; return; }
     // Roll until it is obviously doing something rather than setting a
     // literal maximum, which for a bank of depths is just noise.
     for (int i = 0; i < 3; ++i) roll(static_cast<Element>(nav_.row()));
@@ -296,7 +310,9 @@ class PhoenixjolinPage : public IPage {
     }
     // A roll brings the line back in. Shaking something that is switched off
     // and hearing nothing would read as the dice being broken.
-    if (!elementOn(e)) toggleElement(e);
+    // A rolled part comes in so the roll can be heard -- except the two
+    // oscillators, whose in/out is SPACE's alone (see rollOsc).
+    if (e != EL_OSC1 && e != EL_OSC2 && !elementOn(e)) toggleElement(e);
     if (rolls_[e] < 999) ++rolls_[e];
   }
 
@@ -312,7 +328,9 @@ class PhoenixjolinPage : public IPage {
     // data square at almost the same phase every time and sits railed.
     o.dtune = static_cast<int>(model_.random() % 61u) - 30;
     o.wave = static_cast<uint8_t>(model_.random() % WAVE_COUNT);
-    o.mute = false;
+    // Not un-muted: whether an oscillator is heard is SPACE's decision, and
+    // the usual way to play this page is to listen to the filter alone. The
+    // roll still retunes it, since it drives the register either way.
     if (o.level < 0.2f) o.level = 0.8f;
   }
 

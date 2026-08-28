@@ -1114,7 +1114,7 @@ class PhoenixModel {
   float cpu_load = 0.0f;
   float sample_rate = static_cast<float>(kSampleRate);
   uint8_t machine_mode = MODE_PHOENIXJOLIN;  // what the machine boots into
-  float rate_offset = -4.0f;
+  float rate_offset = 0.0f;
   float master = 0.74f;
   bool playing = true;
 
