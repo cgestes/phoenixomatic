@@ -533,6 +533,12 @@ void PhoenixModel::applyMachineMode() {
   // the one-page modes below. The oscillators are left as they were.
   if (machine_mode == MODE_TARTINATOR) {
     for (int i = 0; i < kDrumVoices; ++i) drum[i].mute = false;
+    // And only the drums: the benjolin voice has no page here, and a voice
+    // you cannot reach should not be the one you hear. 1-4 bring them back.
+    osc[0].mute = true;
+    osc[1].mute = true;
+    comp.mute = true;
+    filter.mute = true;
   }
 
   if (!benjolin) return;

@@ -36,7 +36,9 @@ class Looper {
   // `gate_edge` is the machine's own gate arriving; `take` is whether this one
   // wins its CHANCE roll. A gate that arrives and does not win *ends* the
   // repeat, which is what makes CHANCE mean "how often", rather than only
-  // "how often the loop is replaced".
+  // "how often the loop is replaced" -- but not before the slice that is
+  // playing has finished: the slice is the quantum, and the gate is only
+  // consulted at its boundary. See the definition.
   void glitch(bool gate_edge, bool take, float* left, float* right);
   // Whether a slice is looping, as opposed to the live signal going past.
   bool glitchArmed() const { return glitch_armed_; }
@@ -96,12 +98,19 @@ class Looper {
   int write_ = 0;
   float sample_rate_ = kSampleRate;
 
+  void arm();
   float glitch_len_ = 2205.0f;
   float glitch_step_ = 1.0f;
   bool glitch_reverse_ = false;
   float glitch_read_ = 0.0f;
   float glitch_start_ = 0.0f;
   bool glitch_armed_ = false;
+  // A gate that arrived mid-slice, held until the slice wraps.
+  bool glitch_pending_ = false;
+  bool glitch_pending_take_ = false;
+  // After a "no" at a boundary: a rest of one slice length before the gate
+  // is listened to again, so a fast gate cannot re-arm a millisecond later.
+  float glitch_rest_ = 0.0f;
 
   float grain_len_ = 1100.0f;
   float grain_density_ = 0.5f;

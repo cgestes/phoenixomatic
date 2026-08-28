@@ -41,6 +41,9 @@ void Looper::reset() {
   glitch_read_ = 0.0f;
   glitch_start_ = 0.0f;
   glitch_armed_ = false;
+  glitch_pending_ = false;
+  glitch_pending_take_ = false;
+  glitch_rest_ = 0.0f;
   for (int i = 0; i < kGrains; ++i) grains_[i] = Grain{};
   grain_clock_ = 0.0f;
 }
@@ -94,6 +97,14 @@ void Looper::setGlitchPitch(float ratio) {
 
 void Looper::setGlitchReverse(bool on) { glitch_reverse_ = on; }
 
+// The slice ends at the write head, so it is the audio that just played
+// rather than whatever happens next.
+void Looper::arm() {
+  glitch_start_ = static_cast<float>(write_) - glitch_len_;
+  glitch_read_ = glitch_reverse_ ? glitch_len_ : 0.0f;
+  glitch_armed_ = true;
+}
+
 void Looper::glitch(bool gate_edge, bool take, float* left, float* right) {
   // The gate marks the boundaries; CHANCE decides what happens at each one.
   // Both are needed, because a window that does *not* repeat is a real
@@ -103,15 +114,36 @@ void Looper::glitch(bool gate_edge, bool take, float* left, float* right) {
   // rest of the session, so CHANCE only controlled how often the loop was
   // replaced, never whether it played at all. At 30% you got a permanent
   // stutter rather than the occasional one the number promises.
+  //
+  // But the decision is only taken at a slice boundary. Taken at every edge,
+  // a gate faster than the slice -- the comparator, which is the default and
+  // the only gate the clockless modes have, runs at audio rate -- restarted or
+  // ended the repeat every fraction of a millisecond, and a 90 ms LEN was
+  // never heard: what came out was a buzz. So an edge that lands while a
+  // slice is playing is held, and its answer applied when the slice wraps.
+  // The slice is the quantum; the gate says what happens at the end of it.
+  // With SYNC on, LEN is the gate's own period, so nothing changes there.
+  //
+  // A "no" is a quantum too: one slice length of rest before the gate is
+  // heard again. Without it a fast gate re-armed within a millisecond of
+  // every stop, and CHANCE at anything above zero meant "always". With it,
+  // CHANCE is the share of slice-lengths that repeat, which is what the
+  // number says. A slow gate never notices: its edges are further apart
+  // than the rest anyway.
   if (gate_edge) {
-    if (take) {
-      // The slice ends at the write head, so it is the audio that just played
-      // rather than whatever happens next.
-      glitch_start_ = static_cast<float>(write_) - glitch_len_;
-      glitch_read_ = glitch_reverse_ ? glitch_len_ : 0.0f;
-      glitch_armed_ = true;
-    } else {
-      glitch_armed_ = false;
+    if (glitch_armed_ || glitch_rest_ > 0.0f) {
+      glitch_pending_ = true;
+      glitch_pending_take_ = take;
+    } else if (take) {
+      arm();
+    }
+  }
+  if (!glitch_armed_ && glitch_rest_ > 0.0f) {
+    glitch_rest_ -= 1.0f;
+    if (glitch_rest_ <= 0.0f && glitch_pending_) {
+      glitch_pending_ = false;
+      if (glitch_pending_take_) arm();
+      else glitch_rest_ = glitch_len_;
     }
   }
   if (!glitch_armed_) {
@@ -122,6 +154,22 @@ void Looper::glitch(bool gate_edge, bool take, float* left, float* right) {
   float vl, vr;
   read(glitch_start_ + glitch_read_, &vl, &vr);
   glitch_read_ += glitch_reverse_ ? -glitch_step_ : glitch_step_;
+  const bool wrapped = glitch_reverse_ ? glitch_read_ < 0.0f
+                                       : glitch_read_ >= glitch_len_;
+  if (wrapped && glitch_pending_) {
+    glitch_pending_ = false;
+    if (glitch_pending_take_) {
+      // A fresh slice: the audio that just played, up to the write head.
+      arm();
+      read(glitch_start_ + glitch_read_, &vl, &vr);
+      glitch_read_ += glitch_reverse_ ? -glitch_step_ : glitch_step_;
+    } else {
+      glitch_armed_ = false;
+      glitch_rest_ = glitch_len_;
+      read(static_cast<float>(write_) - 1.0f, left, right);
+      return;
+    }
+  }
   // Wrapped within the slice, not the buffer: that loop is the whole effect.
   //
   // Looped rather than subtracted once, because LEN is a modulation
