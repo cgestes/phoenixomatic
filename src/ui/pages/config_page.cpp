@@ -81,7 +81,7 @@ class ConfigPage : public IPage {
   bool toggleField() override {
     // Two useful ends to flip between, not a walk through all four.
     model_.machine_mode =
-        model_.machine_mode == MODE_ADVANCED ? MODE_CLASSIC : MODE_ADVANCED;
+        model_.machine_mode == MODE_ADVANCED ? MODE_PHOENIXJOLIN : MODE_ADVANCED;
     model_.applyMachineMode();
     return true;
   }
@@ -91,7 +91,7 @@ class ConfigPage : public IPage {
   }
 
   void zeroPage() override {
-    model_.machine_mode = MODE_CLASSIC;   // the origin of the range
+    model_.machine_mode = MODE_PHOENIXJOLIN;   // the origin of the range
     model_.applyMachineMode();
   }
 

@@ -162,7 +162,7 @@ class HomePage : public IPage {
   }
 
   void zeroField() override {
-    if (nav_.row() == kModeRow) setMode(MODE_CLASSIC);
+    if (nav_.row() == kModeRow) setMode(MODE_PHOENIXJOLIN);
     // Not the arithmetic midpoint of -7..+6, which is -0.5 and means
     // nothing. Zero is the middle anyone wants: no transposition at all.
     else model_.rate_offset = 0.0f;
@@ -175,7 +175,7 @@ class HomePage : public IPage {
   // RATE's floor is the one adjustRate clamps to: seven octaves down, where
   // the comparator ticks rather than tones.
   void minField() override {
-    if (nav_.row() == kModeRow) setMode(MODE_CLASSIC);
+    if (nav_.row() == kModeRow) setMode(MODE_PHOENIXJOLIN);
     else model_.rate_offset = -7.0f;
   }
 

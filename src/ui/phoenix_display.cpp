@@ -497,8 +497,8 @@ bool PhoenixDisplay::handleGlobalKey(const UIEvent& ev) {
   if (ev.ctrl && ev.key) {
     int want = -1;
     switch (ev.key) {
-      case 'a': want = MODE_CLASSIC; break;
-      case 's': want = MODE_PHOENIXJOLIN; break;
+      case 'a': want = MODE_PHOENIXJOLIN; break;
+      case 's': want = MODE_CLASSIC; break;
       case 'd': want = MODE_BENJOLIN; break;
       case 'f': want = MODE_ADVANCED; break;
       default: break;

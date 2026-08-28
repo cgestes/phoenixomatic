@@ -23,7 +23,7 @@ const char* const kOscModTypeLabel[MOD_TYPE_COUNT] = {
 };
 const char* const kSeqDestLabel[DEST_COUNT] = { "CV", "CHANCE", "SLEW", "LEN" };
 const char* const kMachineModeLabel[MACHINE_MODE_COUNT] = {
-  "CLASSIC", "PHOENIXJOLIN", "BENJOLIN", "ADVANCED"
+  "PHOENIXJOLIN", "CLASSIC", "BENJOLIN", "ADVANCED"
 };
 const char* const kFxEntryLabel[ENTRY_COUNT] = {
   "ALL", "FX", "GLITCH", "DELAY", "SPACE", "DRY"

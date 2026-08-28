@@ -27,8 +27,8 @@
 // comparison rather than a list. The first three all hide the same things --
 // they differ in which single screen, or how many, they put in front of you.
 enum MachineMode : uint8_t {
-  MODE_CLASSIC = 0,   // one page: the hardware panel, and nothing else
-  MODE_PHOENIXJOLIN,  // one page: a dice per module, played by rolling them
+  MODE_PHOENIXJOLIN = 0,  // one page: a dice per module, played by rolling them
+  MODE_CLASSIC,           // one page: the hardware panel, and nothing else
   MODE_BENJOLIN,      // the whole benjolin, every screen, effects included
   MODE_ADVANCED,      // and the clock, the sequencers and the drums
   MACHINE_MODE_COUNT
@@ -1106,7 +1106,7 @@ class PhoenixModel {
   // on a device with no console that is the only place a number can be seen.
   float cpu_load = 0.0f;
   float sample_rate = static_cast<float>(kSampleRate);
-  uint8_t machine_mode = MODE_BENJOLIN;
+  uint8_t machine_mode = MODE_PHOENIXJOLIN;  // what the machine boots into
   float rate_offset = -4.0f;
   float master = 0.74f;
   bool playing = true;

@@ -377,7 +377,7 @@ class ClassicPage : public IPage {
       return;
     }
     setMode(p == PLACE_MAX ? MACHINE_MODE_COUNT - 1
-          : p == PLACE_MID ? MODE_BENJOLIN : MODE_CLASSIC);
+          : p == PLACE_MID ? MODE_BENJOLIN : MODE_PHOENIXJOLIN);
   }
 
   void setMode(uint8_t mode) {
