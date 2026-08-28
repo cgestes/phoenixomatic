@@ -134,7 +134,10 @@ void installAudioMenu(SdlAudio* audio) {
       NSMenu* tm = [[NSMenu alloc] initWithTitle:@"Transport"];
       NSMenuItem* go = [[NSMenuItem alloc] initWithTitle:@"Go / Stop"
                                                   action:@selector(toggleTransport:)
-                                           keyEquivalent:@"g"];
+                                           keyEquivalent:@""];
+      // No key equivalent: "g" here would be Cmd+G, which the menu bar takes
+      // before SDL sees it -- and Cmd+G is the ADVANCED mode key. Plain G on
+      // the keyboard is the transport already.
       go.target = g_target;
       [tm addItem:go];
       NSMenuItem* top2 = [[NSMenuItem alloc] initWithTitle:@"Transport"
