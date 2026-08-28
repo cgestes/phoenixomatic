@@ -228,6 +228,7 @@ int main(int argc, char** argv) {
   bool list_devices = false;
   int device_index = -1;
   int rate_hz = kSampleRate;
+  int mode = -1;
   for (int i = 1; i < argc; ++i) {
     const char* a = argv[i];
     if (SDL_strcmp(a, "-h") == 0 || SDL_strcmp(a, "--help") == 0) {
@@ -259,6 +260,7 @@ int main(int argc, char** argv) {
           "  - = esc          mute all / unmute all / invert\n"
           "\n"
           "  --rate <hz>      8000 11025 16000 22050 32000 44100 48000\n"
+          "  --mode <n>       start in machine mode n (0..4), e.g. to shoot it\n"
           "\n"
           "mouse: click a value, then drag or scroll. one notch or ten pixels\n"
           "       is one keypress. on macOS the menu bar picks the output and\n"
@@ -269,6 +271,8 @@ int main(int argc, char** argv) {
     if (SDL_strcmp(a, "--audio-list") == 0) list_devices = true;
     else if (SDL_strcmp(a, "--audio") == 0 && i + 1 < argc) {
       device_index = atoi(argv[++i]);
+    } else if (SDL_strcmp(a, "--mode") == 0 && i + 1 < argc) {
+      mode = atoi(argv[++i]);
     } else if (SDL_strcmp(a, "--rate") == 0 && i + 1 < argc) {
       rate_hz = atoi(argv[++i]);
       if (rate_hz < 4000 || rate_hz > kMaxSampleRate) {
@@ -318,6 +322,10 @@ int main(int argc, char** argv) {
   // main thread eight megabytes.
   auto model_ptr = std::make_unique<PhoenixModel>();
   PhoenixModel& model = *model_ptr;
+  if (mode >= 0 && mode < MACHINE_MODE_COUNT) {
+    model.machine_mode = static_cast<uint8_t>(mode);
+    model.applyMachineMode();
+  }
   auto ui_ptr = std::make_unique<PhoenixDisplay>(gfx, model);
   PhoenixDisplay& ui = *ui_ptr;
   auto engine_ptr =

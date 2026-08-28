@@ -15,6 +15,10 @@ class MixPage : public IPage {
   explicit MixPage(PhoenixModel& m) : model_(m) { refreshRows(); }
 
   const char* title() const override { return sub_ == 0 ? "MIX" : "CHAIN"; }
+  // A drum machine needs its mixer as much as the full machine does.
+  bool availableIn(uint8_t mode) const override {
+    return mode >= MODE_BENJOLIN || mode == MODE_TARTINATOR;
+  }
   // The order lives beside the routing because they are the same question
   // asked twice: which effects a voice meets, and in what order.
   int subPageCount() const override { return 2; }

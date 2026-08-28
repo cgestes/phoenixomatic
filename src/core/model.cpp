@@ -23,7 +23,7 @@ const char* const kOscModTypeLabel[MOD_TYPE_COUNT] = {
 };
 const char* const kSeqDestLabel[DEST_COUNT] = { "CV", "CHANCE", "SLEW", "LEN" };
 const char* const kMachineModeLabel[MACHINE_MODE_COUNT] = {
-  "PHOENIXJOLIN", "CLASSIC", "BENJOLIN", "ADVANCED"
+  "PHOENIXJOLIN", "CLASSIC", "TARTINATOR", "BENJOLIN", "ADVANCED"
 };
 const char* const kFxEntryLabel[ENTRY_COUNT] = {
   "ALL", "FX", "GLITCH", "DELAY", "SPACE", "DRY"
@@ -427,8 +427,8 @@ void PhoenixModel::setMuted(int inst, bool muted) {
 }
 
 bool PhoenixModel::instrumentHidden(int inst) const {
-  // BENJOLIN has no drums. Everything else the mode keeps.
-  return machine_mode != MODE_ADVANCED && inst >= INST_KIK;
+  // Only the modes with a clock have drums. Everything else the mode keeps.
+  return !modeHasClock(machine_mode) && inst >= INST_KIK;
 }
 
 // The three below are what the user drives, so they are where the mode is
@@ -493,9 +493,9 @@ void PhoenixModel::tick(float dt) {
 }
 
 void PhoenixModel::applyMachineMode() {
-  // Everything below ADVANCED hides the same modules; the smaller modes
+  // Everything without a clock hides the same modules; the smaller modes
   // differ only in how much of what is left they put on screen.
-  bool benjolin = machine_mode != MODE_ADVANCED;
+  bool benjolin = !modeHasClock(machine_mode);
 
   // Every row on unless the mode hides its source. The bypass is imposed by
   // the mode rather than chosen, so leaving a mode has to restore it -- and
@@ -526,6 +526,13 @@ void PhoenixModel::applyMachineMode() {
       osc[v].mod[3].on = true;   // the other oscillator
     }
     filter.mod[0].on = true;     // the register sweeping the cutoff
+  }
+
+  // TARTINATOR is the drum machine: the drums are the whole point, so they
+  // come in with the mode the way the comparator and the filter come in with
+  // the one-page modes below. The oscillators are left as they were.
+  if (machine_mode == MODE_TARTINATOR) {
+    for (int i = 0; i < kDrumVoices; ++i) drum[i].mute = false;
   }
 
   if (!benjolin) return;

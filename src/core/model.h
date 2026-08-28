@@ -29,6 +29,7 @@
 enum MachineMode : uint8_t {
   MODE_PHOENIXJOLIN = 0,  // one page: a dice per module, played by rolling them
   MODE_CLASSIC,           // one page: the hardware panel, and nothing else
+  MODE_TARTINATOR,        // a drum machine: the clock, the sequencers, the drums
   MODE_BENJOLIN,      // the whole benjolin, every screen, effects included
   MODE_ADVANCED,      // and the clock, the sequencers and the drums
   MACHINE_MODE_COUNT
@@ -72,11 +73,17 @@ enum GateSource : uint8_t {
 extern const char* const kGateLabel[GATE_COUNT];    // "CLK", "CMP A>B", ...
 
 
-// True for the gates that only exist in ADVANCED mode. BENJOLIN has no clock
-// and no second rungler, and a trigger menu should not list doors that are not
-// there.
+// The modes that have a clock, and with it the sequencers and the drums.
+// TARTINATOR is that and nothing else; ADVANCED is that and everything else.
+inline bool modeHasClock(uint8_t machine_mode) {
+  return machine_mode == MODE_ADVANCED || machine_mode == MODE_TARTINATOR;
+}
+
+// True for the gates that only exist where there is a clock. BENJOLIN has no
+// clock and no second rungler, and a trigger menu should not list doors that
+// are not there.
 inline bool gateHidden(uint8_t gate, uint8_t machine_mode) {
-  if (machine_mode == MODE_ADVANCED) return false;
+  if (modeHasClock(machine_mode)) return false;
   return gate == GATE_CLK || gate == GATE_CLK_1 || gate == GATE_CLK_2 ||
          gate == GATE_RUNG_B;
 }
@@ -973,7 +980,7 @@ struct Drum {
 // Rows fed by one are not drawn and cannot be reached — a control for a module
 // you cannot see is worse than no control at all.
 inline bool sourceHidden(SourceId s, uint8_t machine_mode) {
-  if (machine_mode == MODE_ADVANCED) return false;
+  if (modeHasClock(machine_mode)) return false;
   // The function generators are hidden with the sequencers: a Benjolin has
   // neither, and BENJOLIN mode is meant to be the instrument rather than the
   // instrument plus everything else that turned out to fit.

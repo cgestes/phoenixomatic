@@ -431,7 +431,7 @@ bool PhoenixDisplay::handleGlobalKey(const UIEvent& ev) {
   //
   // Its own letter rather than a page's SPACE, so SPACE now means exactly one
   // thing everywhere: toggle whatever is focused.
-  if (ev.key == 'g') {
+  if (ev.key == 'g' && !ev.ctrl && !ev.alt) {   // CMD/ALT+G is a mode, below
     model_.togglePlay();
     return true;
   }
@@ -489,18 +489,20 @@ bool PhoenixDisplay::handleGlobalKey(const UIEvent& ev) {
                    // walking somewhere unexpected
   }
 
-  // CMD (or CTRL) + a/s/d/f picks a machine mode, from any page. It is the
+  // CMD, CTRL or ALT + a/s/d/f/g picks a machine mode -- ALT because in a
+  // browser CMD+letter belongs to the browser, from any page. It is the
   // biggest single decision on the machine and it used to be a field that sat
   // in a different place on every page that showed it -- row 1 on HOME, row 13
   // on the two single-page modes -- because no row was free on all three. A
   // key has no place to be in the wrong.
-  if (ev.ctrl && ev.key) {
+  if ((ev.ctrl || ev.alt) && ev.key) {
     int want = -1;
     switch (ev.key) {
       case 'a': want = MODE_PHOENIXJOLIN; break;
       case 's': want = MODE_CLASSIC; break;
-      case 'd': want = MODE_BENJOLIN; break;
-      case 'f': want = MODE_ADVANCED; break;
+      case 'd': want = MODE_TARTINATOR; break;
+      case 'f': want = MODE_BENJOLIN; break;
+      case 'g': want = MODE_ADVANCED; break;
       default: break;
     }
     if (want >= 0) {

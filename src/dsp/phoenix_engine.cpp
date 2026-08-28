@@ -213,7 +213,7 @@ float PhoenixEngine::mainPeriodMs() const {
   // The clock if the mode has one, the comparator otherwise. A Benjolin has no
   // tempo, but it does have a pulse, and locking a delay to it is the same
   // idea -- which is the whole reason this is measured rather than computed.
-  float p = model_.machine_mode == MODE_ADVANCED ? gatePeriodMs(GATE_CLK) : 0.0f;
+  float p = modeHasClock(model_.machine_mode) ? gatePeriodMs(GATE_CLK) : 0.0f;
   if (p <= 0.0f) p = gatePeriodMs(GATE_CMP_GT);
   return p;
 }
@@ -225,7 +225,7 @@ void PhoenixEngine::tickClock() {
 
   // BENJOLIN has no clock. Held at rest rather than merely ignored, so
   // switching modes does not resume mid-bar from wherever it was left.
-  if (model_.machine_mode != MODE_ADVANCED || !model_.playing) {
+  if (!modeHasClock(model_.machine_mode) || !model_.playing) {
     clk_phase_ = 0.0f;
     model_.clock.step = 0;
     for (int i = 0; i < kClockDividers; ++i) clk_div_count_[i] = 0;
@@ -661,7 +661,7 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
       // set in ratios rather than in hertz, and doing the division in your
       // head is not a feature.
       float func_hz = f.rate;
-      if (gateIsClock(f.gate_src) && model_.machine_mode == MODE_ADVANCED) {
+      if (gateIsClock(f.gate_src) && modeHasClock(model_.machine_mode)) {
         float sixteenth = clockHz(model_.clock.bpm);
         float gate_hz = sixteenth / gateSixteenths(f.gate_src, model_.clock.div);
         func_hz = gate_hz / clockRatioValue(f.ratio);

@@ -38,7 +38,7 @@ class ClockPage : public IPage {
   const char* title() const override { return "CLOCK"; }
   // Not in BENJOLIN's walk: that mode has no clock, and a page whose every
   // output is disconnected is worse than one that is not there.
-  bool availableIn(uint8_t mode) const override { return mode == MODE_ADVANCED; }
+  bool availableIn(uint8_t mode) const override { return modeHasClock(mode); }
 
   void draw(TextScreen& scr) override {
     ClockState& c = model_.clock;
@@ -132,11 +132,11 @@ class ClockPage : public IPage {
     if (ev.code != KEY_LEFT && ev.code != KEY_RIGHT) return false;
     int dir = ev.code == KEY_RIGHT ? 1 : -1;
     if (nav_.row() == kBpmRow) {
-      // Whole BPM on a press, tenths with SHIFT: the coarse step has to be
-      // usable across 2980 of them, and the fine one has to reach a tempo you
-      // are matching by ear.
-      // A tenth of a BPM to match a tempo by ear, one to move, five to travel.
-      setBpm(model_.clock.bpm + static_cast<float>(dir) * stepScale(ev.step));
+      // One BPM with SHIFT to match a tempo by ear, five on a press to move,
+      // fifty to travel: the range runs to 3000, and the shared 0.2 / 1 / 5
+      // steps would take six hundred presses to cross it.
+      float step = ev.step == STEP_FINE ? 1.0f : (ev.step == STEP_SUPER ? 50.0f : 5.0f);
+      setBpm(model_.clock.bpm + static_cast<float>(dir) * step);
       return true;
     }
     setDiv(nav_.row() - kDivRow0,

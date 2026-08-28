@@ -311,7 +311,7 @@ class FuncPage : public IPage {
 
   // Whether the length is a ratio to a clock rather than a time of its own.
   bool locked(const FuncState& f) const {
-    return gateIsClock(f.gate_src) && model_.machine_mode == MODE_ADVANCED;
+    return gateIsClock(f.gate_src) && modeHasClock(model_.machine_mode);
   }
 
   float actualRate(const FuncState& f) const {
