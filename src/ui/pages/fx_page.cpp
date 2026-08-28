@@ -21,6 +21,10 @@ class FxPage : public IPage {
   explicit FxPage(PhoenixModel& m) : model_(m) { refreshRows(); }
 
   const char* title() const override { return "FX"; }
+  // The effects belong to the drum machine as much as to the benjolin.
+  bool availableIn(uint8_t mode) const override {
+    return mode >= MODE_BENJOLIN || mode == MODE_TARTINATOR;
+  }
 
   ParamHint focusedHint() const override {
     const FxState& d = model_.fx;

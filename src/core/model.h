@@ -729,7 +729,7 @@ struct GrainState {
   SyncTime sync;    // grain size against the pulse
   // Half wet by default. GRAIN is a texture rather than an insert -- at zero
   // the page looks like it does nothing, which is how it read.
-  float mix = 0.5f;
+  float mix = 0.0f;   // off at boot
   float size_ms = 50.0f;
   float density = 0.5f;
   float spread = 0.4f;
@@ -860,11 +860,14 @@ enum SpaceMode : uint8_t {
 extern const char* const kSpaceModeLabel[SPACE_MODE_COUNT];
 
 struct SpaceState {
-  uint8_t mode = 0;          // SpaceMode
-  float mix = 0.0f;          // dry at boot; it is an effect, not a voice
-  float size = 0.5f;
-  float decay = 0.6f;
-  float damp = 0.5f;
+  // CLOUD at boot, a little wet: a fog with no direction in it is the one
+  // space that flatters two arguing squares without turning them into a
+  // room. Bright (no damp), fairly big, a medium tail.
+  uint8_t mode = SPACE_CLOUD;
+  float mix = 0.3f;
+  float size = 0.69f;
+  float decay = 0.65f;
+  float damp = 0.0f;
   // Each interval is its own send into the feedback loop. shimmer_pitch is
   // only the layer currently selected on the compact UI row.
   float shimmer_mix[kShimmerCount] = {0.0f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f};

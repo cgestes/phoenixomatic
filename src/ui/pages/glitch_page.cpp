@@ -33,6 +33,10 @@ class GlitchPage : public IPage {
   explicit GlitchPage(PhoenixModel& m) : model_(m) { refreshRows(); }
 
   const char* title() const override { return "GLITCH"; }
+  // The effects belong to the drum machine as much as to the benjolin.
+  bool availableIn(uint8_t mode) const override {
+    return mode >= MODE_BENJOLIN || mode == MODE_TARTINATOR;
+  }
 
   ParamHint focusedHint() const override {
     const GlitchState& d = model_.glitch;

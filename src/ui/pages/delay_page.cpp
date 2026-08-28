@@ -23,6 +23,10 @@ class DelayPage : public IPage {
   explicit DelayPage(PhoenixModel& m) : model_(m) { refreshRows(); }
 
   const char* title() const override { return "DELAY"; }
+  // The effects belong to the drum machine as much as to the benjolin.
+  bool availableIn(uint8_t mode) const override {
+    return mode >= MODE_BENJOLIN || mode == MODE_TARTINATOR;
+  }
 
   void draw(TextScreen& scr) override {
     refreshRows();

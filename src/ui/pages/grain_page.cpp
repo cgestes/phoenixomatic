@@ -22,6 +22,10 @@ class GrainPage : public IPage {
   explicit GrainPage(PhoenixModel& m) : model_(m) { refreshRows(); }
 
   const char* title() const override { return "GRAIN"; }
+  // The effects belong to the drum machine as much as to the benjolin.
+  bool availableIn(uint8_t mode) const override {
+    return mode >= MODE_BENJOLIN || mode == MODE_TARTINATOR;
+  }
 
   ParamHint focusedHint() const override {
     const GrainState& d = model_.grain;
