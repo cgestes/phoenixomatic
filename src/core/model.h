@@ -5,6 +5,7 @@
 #pragma once
 
 #include "../dsp/audio_config.h"
+#include "../dsp/dsp_math.h"
 
 #include <cmath>
 #include <cstdint>
@@ -542,9 +543,7 @@ inline bool compShapeUsesDrive(uint8_t shape) {
 // period 4. Where CLIP flattens, this keeps generating new harmonics, which is
 // what makes it worth having next to CLIP rather than instead of it.
 inline float foldTri(float x) {
-  float q = (x + 1.0f) * 0.25f;
-  q -= std::floor(q);
-  float t = q * 4.0f;
+  float t = fract((x + 1.0f) * 0.25f) * 4.0f;
   return (t < 2.0f ? t : 4.0f - t) - 1.0f;
 }
 
@@ -560,7 +559,7 @@ inline float shapeComp(float a, float b, uint8_t shape, float drive) {
   float d = a - b;
   float g = 1.0f + drive * 15.0f;
   switch (shape) {
-    case CSHAPE_LIM:  return std::tanh(d * g);
+    case CSHAPE_LIM:  return fineTanh(d * g);
     case CSHAPE_CLIP: { float v = d * g; return v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v); }
     case CSHAPE_FOLD: return foldTri(d * g);
     // Rectified: the difference folded about zero, so it runs at twice the

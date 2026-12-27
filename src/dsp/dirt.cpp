@@ -2,10 +2,13 @@
 
 #include <cmath>
 
+#include "audio_config.h"
 #include "dsp_math.h"
 
 void Dirt::init(float sample_rate) {
   sample_rate_ = sample_rate > 1.0f ? sample_rate : 22050.0f;
+  inv_rate_ = 1.0f / sample_rate_;
+  crush_step_ = -1.0f;   // unresolved, so the setter below cannot skip itself
   setDrive(drive_);
   setCrush(crush_);
   setDownsample(down_);
@@ -23,19 +26,37 @@ void Dirt::reset() {
 }
 
 void Dirt::setMode(uint8_t mode) { mode_ = mode < DIRT_MODE_COUNT ? mode : 0; }
-void Dirt::setMix(float v) { mix_ = clamp01(v); }
+PHX_HOT void Dirt::setMix(float v) { mix_ = clamp01(v); }
 
-void Dirt::setDrive(float v) {
+PHX_HOT void Dirt::setDrive(float v) {
   drive_ = clamp01(v);
   // The reference's law. Modest on its own, but each shape adds its own gain
   // on top, and it keeps the panel number meaning what it used to: the old
   // inline stage was 1 + drive*0.04 on a 0..100 field, so DRIVE 8 lands in the
   // same place it always did.
   gain_ = 1.0f + drive_ * 4.0f;
+
+  // BRUTAL's quantiser.
+  //
+  // >= 2 bits, not > 2. The old test excluded the two-bit case, which is
+  // exactly where DRIVE 100 lands, so the top of the dial switched the
+  // quantiser off and came out *cleaner* than the setting below it — 25
+  // distinct output levels at DRIVE 70, and 338 at DRIVE 100.
+  int bits = 8 - static_cast<int>(drive_ * 6.0f);
+  if (bits < 2) bits = 2;
+  brutal_scale_ = static_cast<float>((1 << bits) - 1);
+  brutal_step_ = fastRecip(brutal_scale_);
+
+  // ANNIHILATE's ring modulator. A real oscillator rather than the reference's
+  // constant: it evaluated sin() at a fixed "simplified time", so its ring
+  // modulator was a gain.
+  ring_inc_ = (60.0f + drive_ * 200.0f) * inv_rate_;
 }
 
-void Dirt::setCrush(float v) {
-  crush_ = clamp01(v);
+PHX_HOT void Dirt::setCrush(float v) {
+  v = clamp01(v);
+  if (v == crush_ && crush_step_ >= 0.0f) return;
+  crush_ = v;
   if (crush_ <= 0.0f) {
     crush_levels_ = 0.0f;
     crush_step_ = 0.0f;
@@ -43,18 +64,18 @@ void Dirt::setCrush(float v) {
   }
   // 12 bits down to about 1.5, which is where the grit actually lives; the top
   // bits are inaudible and would spend half the dial doing nothing.
-  crush_levels_ = std::exp2(12.0f - crush_ * 10.5f - 1.0f);
-  crush_step_ = 1.0f / crush_levels_;
+  crush_levels_ = fineExp2(12.0f - crush_ * 10.5f - 1.0f);
+  crush_step_ = fastRecip(crush_levels_);
 }
 
-void Dirt::setDownsample(float v) {
+PHX_HOT void Dirt::setDownsample(float v) {
   down_ = clamp01(v);
   // 1 (off) up to holding each sample for 64, which at 22050 lands the
   // effective rate around 345 Hz — aliasing as an instrument, not a defect.
   down_hold_ = 1 + static_cast<int>(down_ * down_ * 63.0f);
 }
 
-float Dirt::process(float in) {
+PHX_HOT float Dirt::process(float in) {
   if (mix_ <= 0.0f) return in;
 
   float x = in * gain_;
@@ -81,7 +102,7 @@ float Dirt::process(float in) {
       // The bias grows with DRIVE, so the mode gets more lopsided as it is
       // pushed rather than less.
       float b = drive_ * 0.55f;
-      x = std::sin(clamp1(x + b) * kHalfPi) * 0.85f;
+      x = sinSigned(clamp1(x + b) * 0.25f) * 0.85f;
       // Biasing a wave into a clipper is the only way to make the asymmetry
       // survive being driven, and it necessarily leaves DC behind. Taken out
       // here rather than left to the master's blocker: at DRIVE 100 it came to
@@ -103,14 +124,7 @@ float Dirt::process(float in) {
     case DIRT_BRUTAL: {
       // Three stages, each finishing what the last one started.
       x = clamp1(x * 1.5f) * 0.8f;
-      // >= 2 bits, not > 2. The old test excluded the two-bit case, which is
-      // exactly where DRIVE 100 lands, so the top of the dial switched the
-      // quantiser off and came out *cleaner* than the setting below it — 25
-      // distinct output levels at DRIVE 70, and 338 at DRIVE 100.
-      int bits = 8 - static_cast<int>(drive_ * 6.0f);
-      if (bits < 2) bits = 2;
-      float scale = static_cast<float>((1 << bits) - 1);
-      x = std::round(x * scale) / scale;
+      x = roundAway(x * brutal_scale_) * brutal_step_;
       // Driven past the rails before the fold, or there is nothing to fold.
       // Stage one clamps to 0.8 and quantising cannot raise it, so the loop
       // below never once ran: measured at zero folds across every drive and
@@ -125,14 +139,11 @@ float Dirt::process(float in) {
       break;
     }
     case DIRT_ANNIHILATE: {
-      // A real oscillator rather than the reference's constant: it evaluated
-      // sin() at a fixed "simplified time", so its ring modulator was a gain.
-      float ring_hz = 60.0f + drive_ * 200.0f;
-      ring_phase_ += ring_hz / sample_rate_;
-      ring_phase_ -= std::floor(ring_phase_);
-      x *= 1.0f + std::sin(ring_phase_ * kTwoPi) * drive_ * 0.7f;
+      ring_phase_ += ring_inc_;
+      if (ring_phase_ >= 1.0f) ring_phase_ -= 1.0f;
+      x *= 1.0f + sinTurns(ring_phase_) * drive_ * 0.7f;
       x = fastTanh(x * 3.0f);
-      x = std::sin(clamp1(x) * kTwoPi) * 0.6f;
+      x = sinSigned(clamp1(x)) * 0.6f;
       // Sample and hold, faster the further the dial goes. Per instance, not
       // the file-scope statics the reference used — those made every voice
       // share one hold.
@@ -148,7 +159,7 @@ float Dirt::process(float in) {
       break;
   }
 
-  if (crush_levels_ > 0.0f) x = std::round(x * crush_levels_) * crush_step_;
+  if (crush_levels_ > 0.0f) x = roundAway(x * crush_levels_) * crush_step_;
 
   if (down_hold_ > 1) {
     if (++down_count_ >= down_hold_) {

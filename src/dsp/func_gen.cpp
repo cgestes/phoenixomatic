@@ -2,6 +2,7 @@
 
 #include <cmath>
 
+#include "audio_config.h"
 #include "dsp_math.h"
 
 namespace {
@@ -25,6 +26,7 @@ float slopeCurve(float s) { return s * s * (3.0f - 2.0f * s); }
 
 void FuncGen::init(float sample_rate) {
   sample_rate_ = sample_rate > 1.0f ? sample_rate : 22050.0f;
+  dirty_ = true;
   reset();
 }
 
@@ -37,15 +39,55 @@ void FuncGen::reset() {
   last_gate_ = false;
 }
 
-void FuncGen::setShape(float v) { shape_ = clamp01(v); }
-void FuncGen::setSlope(float v) { slope_ = clamp01(v); }
-void FuncGen::setSmooth(float v) { smooth_ = clamp01(v); }
+void FuncGen::setShape(float v) {
+  v = clamp01(v);
+  if (v != shape_) { shape_ = v; dirty_ = true; }
+}
+void FuncGen::setSlope(float v) {
+  v = clamp01(v);
+  if (v != slope_) { slope_ = v; dirty_ = true; }
+}
+void FuncGen::setSmooth(float v) {
+  v = clamp01(v);
+  if (v != smooth_) { smooth_ = v; dirty_ = true; }
+}
 
 void FuncGen::setRate(float hz) {
   // From a shape that takes twenty seconds to one that takes five
   // milliseconds. Past that it is a click, and past *that* it is an
   // oscillator, and there are two of those already.
-  rate_ = hz < 0.05f ? 0.05f : (hz > 200.0f ? 200.0f : hz);
+  hz = hz < 0.05f ? 0.05f : (hz > 200.0f ? 200.0f : hz);
+  if (hz != rate_) { rate_ = hz; dirty_ = true; }
+}
+
+void FuncGen::resolve() {
+  dirty_ = false;
+  // One whole rise and fall takes 1/rate. SLOPE splits that between them, so
+  // moving SLOPE changes the shape without changing how long it lasts -- which
+  // is the point of having a rate at all.
+  const float total = sample_rate_ / rate_;            // in samples
+  const float rise_frac = 0.001f + slopeCurve(slope_) * 0.998f;
+  float rise = total * rise_frac;
+  float fall = total * (1.0f - rise_frac);
+  if (rise < kMinSegmentSamples) rise = kMinSegmentSamples;
+  if (fall < kMinSegmentSamples) fall = kMinSegmentSamples;
+  up_ = 1.0f / rise;
+  down_ = 1.0f / fall;
+
+  // An eighth to eight across the dial. It was a quarter to four, which ran
+  // out before the shape did: at eight the fall drops most of the way in the
+  // first tenth of its time and then trails, which is the tail a cymbal has
+  // and a power of four cannot make.
+  curve_ = std::exp2((shape_ - 0.5f) * 6.0f);
+
+  // Above the middle the corners are rounded off, up to a filter slow enough
+  // that a short shape barely gets off the ground -- which is the sound of it,
+  // and is why the ceiling is where it is rather than higher.
+  if (smooth_ > 0.5f) {
+    const float amount = (smooth_ - 0.5f) * 2.0f;
+    const float hz = 200.0f * std::exp2(-amount * 9.0f);   // 200 Hz down to 0.4
+    round_k_ = 1.0f - std::exp(-kTwoPi * hz / sample_rate_);
+  }
 }
 
 void FuncGen::setMode(uint8_t mode) {
@@ -61,7 +103,7 @@ void FuncGen::setMode(uint8_t mode) {
   }
 }
 
-void FuncGen::setGate(bool high) { gate_ = high; }
+PHX_HOT void FuncGen::setGate(bool high) { gate_ = high; }
 
 // How a segment gets from one end to the other, and which end it is matters.
 //
@@ -74,15 +116,15 @@ void FuncGen::setGate(bool high) { gate_ = high; }
 // Mirrored on the way up, so one dial runs from soft at the bottom, through a
 // straight line in the middle, to percussive at the top: fast off the mark
 // *and* fast off the peak. Still continuous, since both forms are x at k = 1.
-float FuncGen::contour(float x, bool rising) const {
+PHX_HOT float FuncGen::contour(float x, bool rising) const {
   if (x <= 0.0f) return 0.0f;
   if (x >= 1.0f) return 1.0f;
-  // An eighth to eight across the dial. It was a quarter to four, which ran
-  // out before the shape did: at eight the fall drops most of the way in the
-  // first tenth of its time and then trails, which is the tail a cymbal has
-  // and a power of four cannot make.
-  float k = std::exp2((shape_ - 0.5f) * 6.0f);
-  float y = rising ? 1.0f - std::pow(1.0f - x, k) : std::pow(x, k);
+  // Straight in the middle of the dial, which is where it starts and where a
+  // power is an expensive way of doing nothing.
+  float y = x;
+  if (curve_ != 1.0f) {
+    y = rising ? 1.0f - fastPow(1.0f - x, curve_) : fastPow(x, curve_);
+  }
 
   if (smooth_ < 0.5f) {
     // Below the middle the segment folds. Tides does this by running the
@@ -91,7 +133,7 @@ float FuncGen::contour(float x, bool rising) const {
     // toward the end of the segment so the arrival is still clean.
     float amount = (0.5f - smooth_) * 2.0f;
     float bumps = 1.0f + amount * 5.0f;
-    float ripple = std::sin(kTwoPi * y * bumps) * amount * 0.45f * (1.0f - y);
+    float ripple = sinTurns(fract(y * bumps)) * amount * 0.45f * (1.0f - y);
     y += ripple;
     if (y < 0.0f) y = 0.0f;
     if (y > 1.0f) y = 1.0f;
@@ -99,7 +141,7 @@ float FuncGen::contour(float x, bool rising) const {
   return y;
 }
 
-void FuncGen::process(int dt_samples) {
+PHX_HOT void FuncGen::process(int dt_samples) {
   if (dt_samples <= 0) return;
   // An envelope that has finished and has not been asked again is a pow and an
   // exp a sample, spent arriving at zero. Both generators run whether or not
@@ -109,20 +151,10 @@ void FuncGen::process(int dt_samples) {
     smoothed_ = 0.0f;
     return;
   }
-  float dt = static_cast<float>(dt_samples);
-
-  // One whole rise and fall takes 1/rate. SLOPE splits that between them, so
-  // moving SLOPE changes the shape without changing how long it lasts -- which
-  // is the point of having a rate at all.
-  float total = 1.0f / rate_;
-  float rise_frac = 0.001f + slopeCurve(slope_) * 0.998f;
-  float rise = total * rise_frac;
-  float fall = total * (1.0f - rise_frac);
-  float floor_s = kMinSegmentSamples / sample_rate_;
-  if (rise < floor_s) rise = floor_s;
-  if (fall < floor_s) fall = floor_s;
-  float up = dt / (rise * sample_rate_);
-  float down = dt / (fall * sample_rate_);
+  if (dirty_) resolve();
+  const float dt = static_cast<float>(dt_samples);
+  const float up = up_ * dt;
+  const float down = down_ * dt;
 
   bool edge = gate_ && !last_gate_;
   last_gate_ = gate_;
@@ -176,13 +208,11 @@ void FuncGen::process(int dt_samples) {
   float shaped = contour(level_, stage_ == ATTACK || stage_ == HOLD);
 
   if (smooth_ > 0.5f) {
-    // Above the middle the corners are rounded off, up to a filter slow enough
-    // that a short shape barely gets off the ground -- which is the sound of
-    // it, and is why the ceiling is where it is rather than higher.
-    float amount = (smooth_ - 0.5f) * 2.0f;
-    float hz = 200.0f * std::exp2(-amount * 9.0f);   // 200 Hz down to 0.4
-    float k = 1.0f - std::exp(-kTwoPi * hz * dt / sample_rate_);
-    smoothed_ += (shaped - smoothed_) * k;
+    // One step of the pole per sample covered, which is what a call with more
+    // than one in it asks for.
+    for (int i = 0; i < dt_samples; ++i) {
+      smoothed_ += (shaped - smoothed_) * round_k_;
+    }
     out_ = smoothed_;
   } else {
     smoothed_ = shaped;

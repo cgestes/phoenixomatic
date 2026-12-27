@@ -71,6 +71,7 @@ class Looper {
     float step = 1.0f;     // pitch
     float age = 0.0f;      // 0..len
     float len = 1.0f;
+    float win_step = 0.0f;   // window points per sample of age
     float pan = 0.0f;
     // Worked out once, when the grain starts. The pan does not move for the
     // life of a grain, so a cos and a sin per grain per sample were being
@@ -87,13 +88,16 @@ class Looper {
   // then flattened the image -- which is the bug this fixes at the source
   // rather than by not touching the signal.
   //
-  // The Cardputer cannot afford the second second: 88 KB there against 192 on
+  // The Cardputer cannot afford the second second: 44 KB there against 192 on
   // desktop, on top of an engine that is already most of its memory. It keeps
   // the sum, and the two reads return the same number.
-  float buf_[kLen] = {};
+  // Up to four times full scale, because GLITCH can sit anywhere in the chain
+  // and what reaches it has not been limited yet.
+  using Store = SampleStore<4>;
+  StoredSample buf_[kLen] = {};
 #if !defined(PHX_EMBEDDED)
 #define PHX_LOOPER_STEREO 1
-  float buf_r_[kLen] = {};
+  StoredSample buf_r_[kLen] = {};
 #endif
   int write_ = 0;
   float sample_rate_ = kSampleRate;

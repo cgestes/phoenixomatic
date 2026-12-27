@@ -104,18 +104,30 @@ class Space {
     float phase = 0.0f;
     float inc = 0.0f;
   };
-  float lfoStep(Lfo* l) const;
+  // A read that does not move, resolved to a whole number of samples and the
+  // fraction between them. Most of the elements in a tank are like this -- only
+  // two or three are ever modulated -- and working the same split out again on
+  // every sample, with a floor() in it, was a third of what a reverb cost.
+  struct Tap {
+    int back = 1;       // samples behind the write cursor, rounded up
+    float frac = 0.0f;  // how far from there toward the newer neighbour
+  };
+  static Tap tapAt(float delay);
+  static float lfoStep(Lfo* l);
   void setLfo(Lfo* l, float hz, float phase);
 
   // Lengths resolved when SIZE changes rather than per sample: scaling twelve
   // delays and fourteen output taps every sample would cost more than the
   // reverb itself.
   float readLine(const Line& l, float delay) const;
+  float readTap(const Line& l, const Tap& t) const;
   void writeLine(Line* l, float v);
   float allpass(Line* l, float x, float g, float delay);
-  float delayThrough(Line* l, float x, float delay);
+  float allpass(Line* l, float x, float g, const Tap& t);
+  float delayThrough(Line* l, float x, const Tap& t);
 
   void layout();
+  void resize();
   void processFdn(float in, bool gate_open, float* left, float* right);
 #if !defined(PHX_EMBEDDED)
   MiReverb mi_;
@@ -151,8 +163,9 @@ class Space {
   float plate_in_len_[4] = {};
   float plate_a_len_[4] = {};
   float plate_b_len_[4] = {};
-  float tap_l_[7] = {};
-  float tap_r_[7] = {};
+  // The unmodulated ones, ready to read.
+  Tap plate_in_tap_[4], plate_a_tap_[4], plate_b_tap_[4];
+  Tap tap_l_[7], tap_r_[7];
   Lfo pa_lfo_, pb_lfo_;
   float plate_a_ = 0.0f, plate_b_ = 0.0f;
   float plate_damp_a_ = 0.0f, plate_damp_b_ = 0.0f;
@@ -163,6 +176,8 @@ class Space {
   Line cloop_[5];       // four allpasses and a delay, all in one loop
   float cloud_in_len_[4] = {};
   float cloud_len_[5] = {};
+  Tap cloud_in_tap_[4], cloud_tap_[5];
+  Tap cloud_near_, cloud_far_;   // the two listening points in the last delay
   Lfo c_lfo_a_, c_lfo_b_;
   float cloud_fb_ = 0.0f, cloud_damp_ = 0.0f;
 

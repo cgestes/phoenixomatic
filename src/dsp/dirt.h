@@ -38,11 +38,14 @@ class Dirt {
 
  private:
   float sample_rate_ = 22050.0f;
+  float inv_rate_ = 1.0f / 22050.0f;
   uint8_t mode_ = DIRT_SOFT;
   float drive_ = 0.0f, crush_ = 0.0f, down_ = 0.0f, mix_ = 1.0f;
 
   // Resolved in the setters; the hot path only multiplies.
   float gain_ = 1.0f;
+  float brutal_scale_ = 255.0f, brutal_step_ = 1.0f / 255.0f;
+  float ring_inc_ = 0.0f;
   float crush_levels_ = 0.0f, crush_step_ = 0.0f;
   int down_hold_ = 1;
 

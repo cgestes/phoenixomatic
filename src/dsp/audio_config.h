@@ -1,12 +1,34 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 // Arduino builds compile every source file separately, so a define placed in
 // the sketch does not reach the DSP translation units. Derive the hardware
 // profile from the toolchain's build-wide marker instead.
 #if defined(ARDUINO) && !defined(PHX_EMBEDDED)
 #define PHX_EMBEDDED 1
+#endif
+
+// PHX_HOT puts a function in internal RAM instead of flash.
+//
+// Code on this part runs out of SPI flash through a 16 KB instruction cache,
+// and both cores share it. One sample's worth of the render touches about that
+// much code by itself, so it was evicting itself -- and every panel redraw on
+// the other core evicted the rest. A miss is several hundred cycles. That, not
+// arithmetic, is what made "all stages wet" cost 550% of a core when the
+// instructions in it come to 130%.
+//
+// So: everything the audio task runs once a sample carries this, and nothing
+// it calls once a sample may live in flash -- which rules out libm. It costs
+// internal RAM one for one, which is paid for by StoredSample below. Put it on
+// out-of-line definitions only; an inline function goes where its caller is.
+#if defined(__XTENSA__)
+#define PHX_STR2(x) #x
+#define PHX_STR(x) PHX_STR2(x)
+#define PHX_HOT __attribute__((section(".iram1.phx." PHX_STR(__COUNTER__))))
+#else
+#define PHX_HOT
 #endif
 
 // Two different numbers, and confusing them is the whole hazard here.
@@ -94,6 +116,38 @@ inline constexpr int atMaxRate(int samples_at_22050) {
 // task or the UI loop. Temporary, like the rest.
 #if !defined(PHX_BENCH)
 #define PHX_BENCH 0
+#endif
+
+// How the long buffers keep a sample.
+//
+// GLITCH/GRAIN's recorder and DELAY's line are a second each, 88 KB apiece as
+// floats, on a part with about 300 KB to its name: the engine came to 272136
+// bytes and the largest free block was 270324. As sixteen-bit words they are
+// half that, which is what pays for running the render out of RAM.
+//
+// `Range` is the largest value the buffer has to hold; anything past it clips.
+// Truncated rather than rounded, so what goes round a feedback loop always
+// loses a little and a tail reaches true zero instead of a limit cycle.
+#if defined(PHX_EMBEDDED)
+using StoredSample = int16_t;
+template <int Range>
+struct SampleStore {
+  static constexpr float kIn = 32767.0f / static_cast<float>(Range);
+  static constexpr float kOut = static_cast<float>(Range) / 32767.0f;
+  static StoredSample pack(float v) {
+    int i = static_cast<int>(v * kIn);
+    if (i > 32767) i = 32767;
+    if (i < -32767) i = -32767;
+    return static_cast<StoredSample>(i);
+  }
+};
+#else
+using StoredSample = float;
+template <int Range>
+struct SampleStore {
+  static constexpr float kOut = 1.0f;
+  static StoredSample pack(float v) { return v; }
+};
 #endif
 
 // Interleaved stereo. The Cardputer's speaker is mono but its headphone jack

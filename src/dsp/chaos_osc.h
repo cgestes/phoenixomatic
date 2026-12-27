@@ -64,6 +64,7 @@ class ChaosOsc {
   ClockedNoise clocked_[3];
   float out_[3] = {0, 0, 0};
   float sample_rate_ = 22050.0f;
+  float inv_rate_ = 1.0f / 22050.0f;
   float rate_ = 0.04f;
   float skew_ = 0.0f;
   int rung_steps_ = 8;

@@ -5,12 +5,14 @@
 #include "dsp_math.h"
 
 #include "../core/model.h"
+#include "audio_config.h"
 
 // kChaosCoreRate lives in model.h: the page has to quote the same spread the
 // engine integrates at.
 
 void ChaosOsc::init(float sample_rate, uint32_t seed) {
   sample_rate_ = sample_rate > 1.0f ? sample_rate : 22050.0f;
+  inv_rate_ = 1.0f / sample_rate_;
   rng_ = seed ? seed : 1u;
   for (int i = 0; i < 3; ++i) clocked_[i].init(sample_rate_);
   reset();
@@ -43,7 +45,7 @@ void ChaosOsc::reset() {
 //   CHANCE how often a new bit is let in, the Turing Machine's control. At 0
 //          the bit leaving the end is recycled and the figure repeats forever;
 //          at 100 every clock takes fresh data from the other oscillator.
-bool ChaosOsc::tickRungler(bool clock_high, bool data_high) {
+PHX_HOT bool ChaosOsc::tickRungler(bool clock_high, bool data_high) {
   // At the fast end both edges of the square clock the register, which is the
   // one speed no divider can reach: twice the oscillator, without retuning it.
   bool edge = rung_div_ == kRunglerDoubleSpeed
@@ -53,13 +55,13 @@ bool ChaosOsc::tickRungler(bool clock_high, bool data_high) {
   return shiftRungler(edge, data_high);
 }
 
-bool ChaosOsc::tickRunglerEdge(bool clock_edge, bool data_high) {
+PHX_HOT bool ChaosOsc::tickRunglerEdge(bool clock_edge, bool data_high) {
   // No edge detection: the caller already gave us one. x2 has nothing to work
   // with here, so it reads as /1 rather than doing something surprising.
   return shiftRungler(clock_edge, data_high);
 }
 
-bool ChaosOsc::shiftRungler(bool edge, bool data_high) {
+PHX_HOT bool ChaosOsc::shiftRungler(bool edge, bool data_high) {
   if (!edge) return false;
 
   if (rung_div_ > 1 && (++rung_div_count_ % rung_div_) != 0) return false;
@@ -105,12 +107,12 @@ bool ChaosOsc::shiftRungler(bool edge, bool data_high) {
   // TORPOR is the Benjolin's own output: the three bits nearest the exit
   // through a 3-bit DAC, eight levels.
   float torpor =
-      static_cast<float>((rung_shift_ >> (n - 3)) & 0x07u) / 3.5f - 1.0f;
+      static_cast<float>((rung_shift_ >> (n - 3)) & 0x07u) * (1.0f / 3.5f) - 1.0f;
   // INERTIA reads the eight nearest the exit: 256 levels of the same pattern,
   // so it moves in small steps where TORPOR jumps in eighths. At 8 steps that
   // is the whole register, which is where it started.
   float inertia =
-      static_cast<float>((rung_shift_ >> (n - 8)) & 0xFFu) / 127.5f - 1.0f;
+      static_cast<float>((rung_shift_ >> (n - 8)) & 0xFFu) * (1.0f / 127.5f) - 1.0f;
   // APATHY is the top bit of the register as it now stands, raw — the pulse.
   // Read after the shift like the other two, not from the pre-shift out_bit,
   // or it would lag them by a clock.
@@ -147,7 +149,7 @@ uint32_t ChaosOsc::runglerRand() {
   return rung_rng_;
 }
 
-void ChaosOsc::stepCore(Core& c, float dt) {
+PHX_HOT void ChaosOsc::stepCore(Core& c, float dt) {
   switch (mode_) {
     case CHAOS_LORENZ: {
       // Classic Lorenz, time-scaled. sigma/rho/beta at their usual values.
@@ -182,13 +184,13 @@ void ChaosOsc::stepCore(Core& c, float dt) {
         // Skew decides how often the tap is inverted, so it can be steered
         // between periodic and noisy.
         rng_ = rng_ * 1664525u + 1013904223u;
-        bool flip = (static_cast<float>((rng_ >> 16) & 0xFFFF) / 65535.0f) <
+        bool flip = (static_cast<float>((rng_ >> 16) & 0xFFFF) * (1.0f / 65535.0f)) <
                     (skew_ * 0.5f + 0.5f) * 0.35f;
         if (flip) bit ^= 1u;
         c.shift = static_cast<uint8_t>((c.shift << 1) | bit);
         // Three bits through a crude DAC.
         int v = (c.shift & 0x07);
-        c.held = static_cast<float>(v) / 3.5f - 1.0f;
+        c.held = static_cast<float>(v) * (1.0f / 3.5f) - 1.0f;
       }
       c.x = c.held;
       break;
@@ -211,12 +213,12 @@ void ChaosOsc::stepCore(Core& c, float dt) {
   if (!(c.x > -1e4f && c.x < 1e4f)) { c.x = 0.1f; c.y = 0.0f; c.z = 0.0f; }
 }
 
-void ChaosOsc::process(int dt_samples) {
+PHX_HOT void ChaosOsc::process(int dt_samples) {
   // The rungler is clocked by an oscillator, not by time, so it is driven
   // entirely from tickRungler().
   if (mode_ == CHAOS_RUNGLER) return;
 
-  float seconds = static_cast<float>(dt_samples) / sample_rate_;
+  const float seconds = static_cast<float>(dt_samples) * inv_rate_;
 
   for (int i = 0; i < 3; ++i) {
     Core& c = core_[i];
@@ -236,8 +238,11 @@ void ChaosOsc::process(int dt_samples) {
     }
     // Forward Euler needs a small step; subdivide rather than blow up.
     int sub = 1;
-    while (dt / static_cast<float>(sub) > 0.02f && sub < 16) sub *= 2;
-    for (int s = 0; s < sub; ++s) stepCore(c, dt / static_cast<float>(sub));
+    while (dt > 0.02f && sub < 16) {
+      sub *= 2;
+      dt *= 0.5f;
+    }
+    for (int s = 0; s < sub; ++s) stepCore(c, dt);
 
     float raw;
     switch (mode_) {

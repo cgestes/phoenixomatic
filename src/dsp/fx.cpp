@@ -2,10 +2,21 @@
 
 #include <cmath>
 
+#include "audio_config.h"
 #include "dsp_math.h"
+
+namespace {
+// ENSEMBLE's three voices: where each sits in the cycle and in the field. Hard
+// left, middle, hard right at equal power, which is what a cos and a sin per
+// voice per sample were working out from constants.
+constexpr float kVoicePhase[3] = {0.0f, 1.0f / 3.0f, 2.0f / 3.0f};
+constexpr float kVoiceL[3] = {1.0f, 0.70710678f, 0.0f};
+constexpr float kVoiceR[3] = {0.0f, 0.70710678f, 1.0f};
+}  // namespace
 
 void Fx::init(float sample_rate) {
   sample_rate_ = sample_rate > 1.0f ? sample_rate : 22050.0f;
+  inv_rate_ = 1.0f / sample_rate_;
   reset();
 }
 
@@ -18,24 +29,24 @@ void Fx::reset() {
 }
 
 void Fx::setMode(uint8_t mode) { mode_ = mode < FX_MODE_COUNT ? mode : 0; }
-void Fx::setRate(float v) { rate_ = clamp01(v); }
-void Fx::setDepth(float v) { depth_ = clamp01(v); }
-void Fx::setFeedback(float v) { feedback_ = clamp01(v); }
-void Fx::setMix(float v) { mix_ = clamp01(v); }
+PHX_HOT void Fx::setRate(float v) { rate_ = clamp01(v); }
+PHX_HOT void Fx::setDepth(float v) { depth_ = clamp01(v); }
+PHX_HOT void Fx::setFeedback(float v) { feedback_ = clamp01(v); }
+PHX_HOT void Fx::setMix(float v) { mix_ = clamp01(v); }
 
-float Fx::readDelay(float back) const {
+inline float Fx::readDelay(float back) const {
   if (back < 1.0f) back = 1.0f;
   if (back > kMaxDelay - 2) back = kMaxDelay - 2;
   float pos = static_cast<float>(write_) - back;
   if (pos < 0.0f) pos += static_cast<float>(kMaxDelay);
   int i0 = static_cast<int>(pos);
+  const float frac = pos - static_cast<float>(i0);
   if (i0 >= kMaxDelay) i0 -= kMaxDelay;
-  float frac = pos - std::floor(pos);
   int i1 = i0 + 1 >= kMaxDelay ? 0 : i0 + 1;
   return buf_[i0] * (1.0f - frac) + buf_[i1] * frac;
 }
 
-void Fx::process(float in, float* left, float* right) {
+PHX_HOT void Fx::process(float in, float* left, float* right) {
   if (mix_ <= 0.0f) {
     *left = in;
     *right = in;
@@ -46,9 +57,9 @@ void Fx::process(float in, float* left, float* right) {
   // 6 Hz, squared so the slow end has most of the dial — that is where chorus
   // and phaser live, and the fast end is a special effect.
   float hz = 0.05f + rate_ * rate_ * 6.0f;
-  phase_ += hz / sample_rate_;
-  phase_ -= std::floor(phase_);
-  float lfo = std::sin(phase_ * kTwoPi);
+  phase_ += hz * inv_rate_;
+  if (phase_ >= 1.0f) phase_ -= 1.0f;
+  const float lfo = sinTurns(phase_);
 
   float wet_l = 0.0f, wet_r = 0.0f;
 
@@ -90,16 +101,14 @@ void Fx::process(float in, float* left, float* right) {
         // Evenly spaced around the cycle, so the voices never all sweep the
         // same way at once — that spacing is the whole difference between
         // ensemble and three chorus voices in unison.
-        float ph = phase_ + static_cast<float>(v) / static_cast<float>(voices);
-        ph -= std::floor(ph);
-        float d = base + (std::sin(ph * kTwoPi) * 0.5f + 0.5f) * span;
-        float s = readDelay(d);
-        float pan = voices > 1
-                        ? (static_cast<float>(v) / static_cast<float>(voices - 1)) * 2.0f - 1.0f
-                        : 0.0f;
-        float ang = (pan * 0.5f + 0.5f) * kHalfPi;
-        wet_l += s * std::cos(ang);
-        wet_r += s * std::sin(ang);
+        float ph = phase_ + kVoicePhase[v];
+        if (ph >= 1.0f) ph -= 1.0f;
+        const float d = base + (sinTurns(ph) * 0.5f + 0.5f) * span;
+        const float s = readDelay(d);
+        // CHORUS is one voice, and it sits where the middle one does.
+        const int at = voices > 1 ? v : 1;
+        wet_l += s * kVoiceL[at];
+        wet_r += s * kVoiceR[at];
       }
       if (voices > 1) {
         wet_l *= 0.7f;

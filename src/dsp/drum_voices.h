@@ -23,6 +23,7 @@ class DrumVoice {
   float noise();
 
   float sample_rate_ = 22050.0f;
+  float inv_rate_ = 1.0f / 22050.0f;
   uint8_t kind_ = DRUM_KICK;
   uint32_t rng_ = 1;
 
@@ -38,4 +39,5 @@ class DrumVoice {
 
   // Params, normalised at set time so process() stays cheap.
   float tune_ = 0.5f, decay_ = 0.6f, p3_ = 0.3f, p4_ = 0.5f, p5_ = 0.2f;
+  float kick_norm_ = 1.0f;   // one over tanh(drive), so DRIVE is not a volume
 };

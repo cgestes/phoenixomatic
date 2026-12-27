@@ -2,6 +2,7 @@
 
 #include <cmath>
 
+#include "audio_config.h"
 #include "dsp_math.h"
 
 namespace {
@@ -16,6 +17,7 @@ inline float decayCoeff(float amount, float sample_rate, float min_s, float max_
 
 void DrumVoice::init(float sample_rate, uint8_t kind, uint32_t seed) {
   sample_rate_ = sample_rate > 1.0f ? sample_rate : 22050.0f;
+  inv_rate_ = 1.0f / sample_rate_;
   kind_ = kind;
   rng_ = seed ? seed : 0x9E3779B9u;
   env_ = 0.0f;
@@ -31,11 +33,12 @@ void DrumVoice::setParams(int tune, int decay, int p3, int p4, int p5) {
   tune_ = norm(tune);
   decay_ = norm(decay);
   p3_ = norm(p3);
+  kick_norm_ = fastRecip(fineTanh(1.0f + p3_ * 6.0f));
   p4_ = norm(p4);
   p5_ = norm(p5);
 }
 
-float DrumVoice::noise() {
+inline float DrumVoice::noise() {
   rng_ ^= rng_ << 13;
   rng_ ^= rng_ >> 17;
   rng_ ^= rng_ << 5;
@@ -68,7 +71,7 @@ void DrumVoice::trigger(float velocity) {
   }
 }
 
-float DrumVoice::process() {
+PHX_HOT float DrumVoice::process() {
   if (env_ <= 0.0005f) {
     env_ = 0.0f;
     return 0.0f;
@@ -81,20 +84,20 @@ float DrumVoice::process() {
       // Sine whose pitch drops from the click frequency to the body.
       float base = 35.0f + tune_ * 90.0f;
       float hz = base * (1.0f + penv_ * (3.0f + p4_ * 9.0f));
-      phase_ += hz / sample_rate_;
+      phase_ += hz * inv_rate_;
       if (phase_ >= 1.0f) phase_ -= 1.0f;
-      out = std::sin(phase_ * kTwoPi);
+      out = sinTurns(phase_);
       // DRIVE folds the peak over, which is where the weight comes from.
       float drive = 1.0f + p3_ * 6.0f;
-      out = std::tanh(out * drive) / std::tanh(drive);
+      out = fineTanh(out * drive) * kick_norm_;
       penv_ *= penv_dec_;
       break;
     }
     case DRUM_SNARE: {
       float hz = 120.0f + tune_ * 300.0f;
-      phase_ += hz / sample_rate_;
+      phase_ += hz * inv_rate_;
       if (phase_ >= 1.0f) phase_ -= 1.0f;
-      float tone = std::sin(phase_ * kTwoPi) * (1.0f - p4_);
+      float tone = sinTurns(phase_) * (1.0f - p4_);
       // Bandpassed noise for the wires; SNAP moves the band up.
       float n = noise();
       float f = 0.10f + p3_ * 0.55f;
@@ -113,7 +116,7 @@ float DrumVoice::process() {
       lp_ += f * (n - lp_);
       float hp = n - lp_;
       if (p5_ > 0.01f) {
-        phase_ += (2100.0f + tune_ * 3500.0f) / sample_rate_;
+        phase_ += (2100.0f + tune_ * 3500.0f) * inv_rate_;
         if (phase_ >= 1.0f) phase_ -= 1.0f;
         float metal = (phase_ < 0.5f ? 1.0f : -1.0f) * 0.35f * p5_;
         hp = hp * (1.0f - p5_ * 0.4f) + metal * hp;

@@ -47,6 +47,7 @@ class Fx {
 
   float buf_[kMaxDelay] = {};
   int write_ = 0;
+  float inv_rate_ = 1.0f / 22050.0f;
   float phase_ = 0.0f;
   float fb_ = 0.0f;
   float ap_[kStages] = {};

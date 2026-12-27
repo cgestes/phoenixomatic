@@ -2,6 +2,7 @@
 
 #include <cmath>
 
+#include "audio_config.h"
 #include "dsp_math.h"
 
 namespace {
@@ -43,7 +44,8 @@ const Formant kVowelTable[4][5][3] = {
   },
 };
 
-float dbToGain(float db) { return std::pow(10.0f, db * 0.05f); }
+// Ten to the db over twenty, as a power of two.
+inline float dbToGain(float db) { return fineExp2(db * 0.166096405f); }
 
 // Where the comb stops ringing and starts sustaining -- the same place on the
 // dial as every other filter crosses over, so "the top of RES sings" is one
@@ -53,7 +55,7 @@ constexpr float kCombSing = 0.86f;
 // How much the BELL allpasses bend the harmonics off their whole numbers.
 constexpr float kBellAp = 0.62f;
 
-float clampf(float v, float lo, float hi) {
+inline float clampf(float v, float lo, float hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
@@ -61,6 +63,12 @@ float clampf(float v, float lo, float hi) {
 
 void Filter::init(float sample_rate) {
   sample_rate_ = sample_rate > 1.0f ? sample_rate : 22050.0f;
+  inv_rate_ = 1.0f / sample_rate_;
+  // The rate is in every coefficient and in none of the early-outs, so a new
+  // one has to make them all look stale.
+  cutoff_hz_ = -1.0f;
+  vowel_seen_tune_ = -1.0f;
+  comb_seen_hz_ = -1.0f;
   setCutoff(800.0f);
   setResonance(0.3f);
   reset();
@@ -79,13 +87,13 @@ void Filter::reset() {
   scream_last_ = 0.0f;
 }
 
-void Filter::setTune(float u01) { tune_ = clampf(u01, 0.0f, 1.0f); }
-void Filter::setMorph(float u01) { morph_ = clampf(u01, 0.0f, 1.0f); }
+PHX_HOT void Filter::setTune(float u01) { tune_ = clampf(u01, 0.0f, 1.0f); }
+PHX_HOT void Filter::setMorph(float u01) { morph_ = clampf(u01, 0.0f, 1.0f); }
 
-void Filter::setMode(uint8_t mode) { mode_ = mode < FILT_MODE_COUNT ? mode : 0; }
+PHX_HOT void Filter::setMode(uint8_t mode) { mode_ = mode < FILT_MODE_COUNT ? mode : 0; }
 void Filter::setType(uint8_t type) { type_ = type < FILT_TYPE_COUNT ? type : 0; }
 
-void Filter::setCutoff(float hz) {
+PHX_HOT void Filter::setCutoff(float hz) {
   // Below a few Hz the filter is doing nothing audible, and above ~0.45 of the
   // sample rate tan() runs away.
   float nyq = sample_rate_ * 0.45f;
@@ -99,11 +107,11 @@ void Filter::setCutoff(float hz) {
   // a few hundred cycles each, which is where the budget went.
   if (hz == cutoff_hz_) return;
   cutoff_hz_ = hz;
-  g_ = std::tan(kPi * hz / sample_rate_);
+  g_ = tanHalfTurns(hz * inv_rate_);
   updateCoefficients();
 }
 
-void Filter::setResonance(float r) {
+PHX_HOT void Filter::setResonance(float r) {
   if (r < 0.0f) r = 0.0f;
   if (r > 1.0f) r = 1.0f;
   if (r == res_) return;
@@ -133,10 +141,11 @@ void Filter::setResonance(float r) {
   // the acid sound and also a volume drop. Given back here so the mode does
   // not get quieter the more you ask of it.
   makeup_ = 1.0f + r * 1.6f;
+  scream_trim_ = 0.62f * fastRecip(1.0f + r * 1.2f);
   updateCoefficients();
 }
 
-void Filter::updateCoefficients() {
+PHX_HOT void Filter::updateCoefficients() {
   // Negative damping is what makes this sing, and near the top of the cutoff
   // range it is also what makes it diverge. At the ceiling g is 6.3: a pole
   // that far out gains more per sample than the saturator on the other
@@ -152,12 +161,12 @@ void Filter::updateCoefficients() {
   // again, as it was before.
   keff_ = k_;
   if (keff_ < 0.0f) {
-    float fade = (0.8f - g_) / 0.45f;
+    float fade = (0.8f - g_) * (1.0f / 0.45f);
     if (fade < 0.0f) fade = 0.0f;
     if (fade > 1.0f) fade = 1.0f;
     keff_ *= fade;
   }
-  a1_ = 1.0f / (1.0f + g_ * (g_ + keff_));
+  a1_ = fastRecip(1.0f + g_ * (g_ + keff_));
   a2_ = g_ * a1_;
   a3_ = g_ * a2_;
   // The ladder's stages are the same topology-preserving one-pole, so they
@@ -174,16 +183,17 @@ void Filter::updateCoefficients() {
   // The cubic's weight. Scaling it by g alone still left the top of the range
   // three times as loud as the bottom -- the residual measured as very nearly
   // one more power of g, so the weight takes g to the 1.75 and the amplitude
-  // comes out flat. Two square roots, next to a tan() that was already here.
+  // comes out flat.
   float gn = g_ > 2.0f ? 2.0f : (g_ < 1e-4f ? 1e-4f : g_);
-  nl_ = 4.4f * gn * gn / std::sqrt(std::sqrt(gn));
-  gl_ = g_ / (1.0f + g_);
+  nl_ = 4.4f * fastPow(gn, 1.75f);
+  gl_ = g_ * fastRecip(1.0f + g_);
   // The cascade's own gain, needed to solve the loop below in one step.
   float g2 = gl_ * gl_;
   gl4_ = g2 * g2;
+  ladder_div_ = fastRecip(1.0f + kres_ * gl4_);
 }
 
-float Filter::process(float in) {
+PHX_HOT float Filter::process(float in) {
   // A hiss at a hundred dB down, which is the whole reason either of these can
   // sing at all.
   //
@@ -255,7 +265,7 @@ float Filter::process(float in) {
   }
 }
 
-float Filter::processLadder(float in) {
+PHX_HOT float Filter::processLadder(float in) {
   // Four one-poles in series with the last fed back to the input.
   //
   // Solved rather than delayed. A one-sample delay in the feedback costs phase
@@ -273,7 +283,7 @@ float Filter::processLadder(float in) {
   float S4 = (1.0f - gl_) * s4_;
   float g2 = gl_ * gl_, g3 = g2 * gl_;
   float Y = g3 * S1 + g2 * S2 + gl_ * S3 + S4;
-  float y4 = (gl4_ * in + Y) / (1.0f + kres_ * gl4_);
+  float y4 = (gl4_ * in + Y) * ladder_div_;
 
   // The saturation sits on the feedback only. Solving the loop and *then*
   // saturating means the tuning stays exact while the amplitude still has
@@ -341,7 +351,7 @@ float Filter::processLadder(float in) {
   return clamp1(out * trim);
 }
 
-void Filter::updateVowel() {
+PHX_HOT void Filter::updateVowel() {
   // Rebuilding three bandpasses means three tangents, so it is done only when
   // one of the three things it depends on has actually moved. A vowel that is
   // being swept flat out changes tune_ every sample and this rebuilds every
@@ -377,22 +387,22 @@ void Filter::updateVowel() {
   // other -- 0.73 down to 0.09 measured, on the same input. Taking the root
   // gives back most of that without letting the wide end clip.
   float kn = kb > 0.05f ? kb : 0.05f;
-  float norm = 0.64f * std::pow(kn, 0.35f);
+  float norm = 0.64f * fastPow(kn, 0.35f);
   float nyq = sample_rate_ * 0.45f;
   for (int i = 0; i < 3; ++i) {
     // Frequencies interpolate in the log domain: halfway between 250 and 1000
     // is 500 to an ear, not 625, and linear interpolation made the middle of
     // every sweep sound like a different vowel from either end.
-    float hz = std::exp(std::log(a[i].hz) +
-                        (std::log(b[i].hz) - std::log(a[i].hz)) * t);
+    const float la = fastLog2(a[i].hz);
+    float hz = fineExp2(la + (fastLog2(b[i].hz) - la) * t);
     hz = clampf(hz, 20.0f, nyq);
-    float g = std::tan(kPi * hz / sample_rate_);
+    float g = tanHalfTurns(hz * inv_rate_);
     float k = kb;
     // Above about 3 kHz a negatively damped two-pole runs away rather than
     // sings, exactly as the state variable does -- so the third formant, which
     // lives up there, keeps a little damping and only the lower two howl.
     if (k < 0.0f) {
-      float fade = (0.8f - g) / 0.45f;
+      float fade = (0.8f - g) * (1.0f / 0.45f);
       k *= fade < 0.0f ? 0.0f : (fade > 1.0f ? 1.0f : fade);
     }
     band_[i].k = k;
@@ -403,8 +413,8 @@ void Filter::updateVowel() {
     // over most of its range and then jumps to the clip at both ends of it.
     // Here the singing lands at 0.35, alongside the other filters, and nothing
     // clips at any setting of EDGE with a hot pulse train going in.
-    band_[i].nl = 3.0f * gn * gn / std::sqrt(std::sqrt(gn));
-    band_[i].a1 = 1.0f / (1.0f + g * (g + k));
+    band_[i].nl = 3.0f * fastPow(gn, 1.75f);
+    band_[i].a1 = fastRecip(1.0f + g * (g + k));
     band_[i].a2 = g * band_[i].a1;
     band_[i].a3 = g * band_[i].a2;
     // Times the damping, which is the whole difference between a formant and
@@ -425,7 +435,7 @@ void Filter::updateVowel() {
   }
 }
 
-float Filter::processVowel(float in) {
+PHX_HOT float Filter::processVowel(float in) {
   updateVowel();
   // Three bandpasses side by side rather than in series: a formant is a bump
   // in the response, and bumps add. In series they would multiply, and three
@@ -456,16 +466,19 @@ float Filter::processVowel(float in) {
   return clamp1(out * 1.5f);
 }
 
-float Filter::processComb(float in) {
-  // A tuned delay with its output fed back to its input. Where every other
-  // filter here takes something away, this one adds: the pulse train goes in
-  // and comes out as a plucked string, and the machine gets a pitch it did not
-  // have before.
-  //
+PHX_HOT void Filter::updateComb() {
+  if (cutoff_hz_ == comb_seen_hz_ && res_ == comb_seen_res_ &&
+      mode_ == comb_seen_mode_) {
+    return;
+  }
+  comb_seen_hz_ = cutoff_hz_;
+  comb_seen_res_ = res_;
+  comb_seen_mode_ = mode_;
+
   // A negative feedback comb resonates on odd multiples of half its rate, so
   // ODD gets half the delay to put its fundamental back on the dial.
   float hz = cutoff_hz_;
-  float d = sample_rate_ / (mode_ == FILT_HP ? 2.0f * hz : hz);
+  float d = sample_rate_ * fastRecip(mode_ == FILT_HP ? 2.0f * hz : hz);
   // BELL puts two allpasses in the loop and they are not free: each one delays
   // by about (1+a)/(1-a) samples on top of the line, which measured as the
   // pitch running 3% flat at the bottom of the range and 22% flat at the top.
@@ -474,16 +487,7 @@ float Filter::processComb(float in) {
   // that is the entire point of the mode -- but the fundamental lands.
   if (mode_ == FILT_NOTCH) d -= 2.0f * (1.0f + kBellAp) / (1.0f - kBellAp);
   d = clampf(d, 2.0f, static_cast<float>(kCombMax - 2));
-
-  // Read a fraction of a sample back, because the tuning is continuous and the
-  // buffer is not: without this the pitch moves in steps that get coarser the
-  // higher you tune, which at the top is a semitone at a time.
-  float rp = static_cast<float>(comb_write_) - d;
-  while (rp < 0.0f) rp += static_cast<float>(kCombMax);
-  int i0 = static_cast<int>(rp);
-  float fr = rp - static_cast<float>(i0);
-  int i1 = i0 + 1 >= kCombMax ? 0 : i0 + 1;
-  float y = comb_[i0] + (comb_[i1] - comb_[i0]) * fr;
+  comb_len_ = d;
 
   // Feedback from a decay *time*, not a fixed loss per trip. A flat 0.945 per
   // round trip sounds reasonable and is not: a 110 Hz note goes round 110
@@ -519,32 +523,54 @@ float Filter::processComb(float in) {
     // half a percent per trip -- less than the interpolator and the DC blocker
     // take out on the way round, and the note never got started. The floor is
     // what guarantees the loop actually has gain in it.
-    float per_trip = std::exp(excess * 15.0f * d / sample_rate_) - 1.0f;
+    float per_trip = fineExp(excess * 15.0f * d * inv_rate_) - 1.0f;
     float least = excess * 0.04f;
     fb = 1.0f + (per_trip > least ? per_trip : least);
   } else {
-    float t60 = 0.1f * std::pow(300.0f, res_ / kCombSing);
-    fb = std::exp(-6.9078f * d / (t60 * sample_rate_));
+    // A tenth of a second times 300 to the dial, inverted: 8.2288 is log2(300).
+    const float per_s = 10.0f * fineExp2(-res_ * (8.2288187f / kCombSing));
+    fb = fineExp(-6.9078f * d * per_s * inv_rate_);
     if (fb > 0.9995f) fb = 0.9995f;
   }
+  comb_fb_ = fb;
+
+  // STRING's damping, and where it sits.
+  //
+  // The corner sits at a multiple of the note, not at a fixed frequency.
+  // Fixed, it was a lowpass at about 750 Hz sitting in the loop, so a
+  // string tuned to 880 was above its own damping and died on the spot --
+  // measured, the top of the range rang for a twentieth of a second while
+  // the bottom rang for one. RES opens it up, so a long pluck is also a
+  // bright one, which is how a real string behaves too.
+  float corner = hz * (2.0f + res_ * 10.0f);
+  float nyq = sample_rate_ * 0.45f;
+  if (corner > nyq) corner = nyq;
+  comb_a_ = 1.0f - fineExp(-kTwoPi * corner * inv_rate_);
+}
+
+PHX_HOT float Filter::processComb(float in) {
+  // A tuned delay with its output fed back to its input. Where every other
+  // filter here takes something away, this one adds: the pulse train goes in
+  // and comes out as a plucked string, and the machine gets a pitch it did not
+  // have before.
+  updateComb();
+
+  // Read a fraction of a sample back, because the tuning is continuous and the
+  // buffer is not: without this the pitch moves in steps that get coarser the
+  // higher you tune, which at the top is a semitone at a time.
+  float rp = static_cast<float>(comb_write_) - comb_len_;
+  while (rp < 0.0f) rp += static_cast<float>(kCombMax);
+  int i0 = static_cast<int>(rp);
+  float fr = rp - static_cast<float>(i0);
+  int i1 = i0 + 1 >= kCombMax ? 0 : i0 + 1;
+  float y = comb_[i0] + (comb_[i1] - comb_[i0]) * fr;
 
   switch (mode_) {
     case FILT_LP: {
       // STRING: a little of the top taken off on every trip round, which is
       // what makes a plucked string die from the top down instead of all at
       // once.
-      //
-      // The corner sits at a multiple of the note, not at a fixed frequency.
-      // Fixed, it was a lowpass at about 750 Hz sitting in the loop, so a
-      // string tuned to 880 was above its own damping and died on the spot --
-      // measured, the top of the range rang for a twentieth of a second while
-      // the bottom rang for one. RES opens it up, so a long pluck is also a
-      // bright one, which is how a real string behaves too.
-      float corner = hz * (2.0f + res_ * 10.0f);
-      float nyq = sample_rate_ * 0.45f;
-      if (corner > nyq) corner = nyq;
-      float a = 1.0f - std::exp(-kTwoPi * corner / sample_rate_);
-      comb_damp_ += a * (y - comb_damp_);
+      comb_damp_ += comb_a_ * (y - comb_damp_);
       y = comb_damp_;
       break;
     }
@@ -578,13 +604,13 @@ float Filter::processComb(float in) {
   float hp = y - dc_x_ + 0.9975f * dc_y_;
   dc_x_ = y;
   dc_y_ = hp;
-  float into = fastTanh(in + hp * fb);
+  float into = fastTanh(in + hp * comb_fb_);
   comb_[comb_write_] = into;
   comb_write_ = comb_write_ + 1 >= kCombMax ? 0 : comb_write_ + 1;
   return clamp1(y);
 }
 
-float Filter::processScream(float in) {
+PHX_HOT float Filter::processScream(float in) {
   // A filter whose own output moves its cutoff. Every other filter here is a
   // thing you do to a signal; this one is in a loop with itself, which is the
   // machine's entire premise applied one level down.
@@ -610,7 +636,7 @@ float Filter::processScream(float in) {
   // that has to be asked twice is not a scream. Past zero it holds its own
   // note and the modulation bends that note, which is the sound.
   float k = 0.5f - res_ * 0.56f;
-  float a1 = 1.0f / (1.0f + g * (g + k));
+  float a1 = fastRecip(1.0f + g * (g + k));
   float a2 = g * a1;
   float a3 = g * a2;
 
@@ -638,7 +664,7 @@ float Filter::processScream(float in) {
   // the dial, so the trim has to as well. At the bottom this is supposed to be
   // an ordinary filter and nothing else, and at the top a filter with a Q of
   // twenty being thrown six octaves has a great deal of gain in it.
-  out = clamp1(out * 0.62f / (1.0f + res_ * 1.2f));
+  out = clamp1(out * scream_trim_);
   // The clamped output is what goes back to the cutoff, so however far the
   // chaos wanders, g has a floor and a ceiling it cannot leave.
   scream_last_ = out;

@@ -2,21 +2,29 @@
 
 #include <cmath>
 
+#include "audio_config.h"
 #include "dsp_math.h"
 
 void MultiDelay::init(float sample_rate) {
   sample_rate_ = sample_rate > 1.0f ? sample_rate : 22050.0f;
+  for (int i = 0; i < kDelayTaps; ++i) seen_ms_[i] = -1.0f;
   reset();
 }
 
 void MultiDelay::reset() {
-  for (int i = 0; i < kMaxDelay; ++i) buf_[i] = 0.0f;
+  for (int i = 0; i < kMaxDelay; ++i) buf_[i] = 0;
   write_ = 0;
   fb_lp_ = 0.0f;
 }
 
 void MultiDelay::setTap(int i, float time_ms, float level, float pan) {
   if (i < 0 || i >= kDelayTaps) return;
+  if (time_ms == seen_ms_[i] && level == seen_level_[i] && pan == seen_pan_[i]) {
+    return;
+  }
+  seen_ms_[i] = time_ms;
+  seen_level_[i] = level;
+  seen_pan_[i] = pan;
   if (time_ms < 1.0f) time_ms = 1.0f;
   if (time_ms > static_cast<float>(kDelayMaxMs)) time_ms = static_cast<float>(kDelayMaxMs);
   base_[i] = time_ms * 0.001f * sample_rate_;
@@ -36,16 +44,16 @@ void MultiDelay::setTap(int i, float time_ms, float level, float pan) {
   }
 }
 
-void MultiDelay::setFeedback(float v) { feedback_ = clamp01(v); }
-void MultiDelay::setDamp(float v) { damp_coeff_ = dampCoeff(v); }
+PHX_HOT void MultiDelay::setFeedback(float v) { feedback_ = clamp01(v); }
+PHX_HOT void MultiDelay::setDamp(float v) { damp_coeff_ = dampCoeff(v); }
 
-void MultiDelay::setTimeScale(float v) {
+PHX_HOT void MultiDelay::setTimeScale(float v) {
   // Generous either way, but never to zero: a delay of no length is a feedback
   // loop with nothing in it.
   time_scale_ = v < 0.05f ? 0.05f : (v > 4.0f ? 4.0f : v);
 }
 
-float MultiDelay::readAt(float samples_back) const {
+inline float MultiDelay::readAt(float samples_back) const {
   if (samples_back < 1.0f) samples_back = 1.0f;
   if (samples_back > kMaxDelay - 2) samples_back = kMaxDelay - 2;
   float pos = static_cast<float>(write_) - samples_back;
@@ -61,10 +69,10 @@ float MultiDelay::readAt(float samples_back) const {
   // interpolation right and this puts the index back in the buffer.
   if (i0 >= kMaxDelay) i0 -= kMaxDelay;
   int i1 = i0 + 1 >= kMaxDelay ? 0 : i0 + 1;
-  return buf_[i0] * (1.0f - frac) + buf_[i1] * frac;
+  return (buf_[i0] * (1.0f - frac) + buf_[i1] * frac) * Store::kOut;
 }
 
-void MultiDelay::process(float in, float* left, float* right) {
+PHX_HOT void MultiDelay::process(float in, float* left, float* right) {
   float l = 0.0f, r = 0.0f;
 
   for (int i = 0; i < kDelayTaps; ++i) {
@@ -81,7 +89,7 @@ void MultiDelay::process(float in, float* left, float* right) {
 
   // The line is bounded even at full feedback: the loop can sustain but it
   // cannot climb.
-  buf_[write_] = std::tanh(in + fb_lp_ * feedback_);
+  buf_[write_] = Store::pack(fineTanh(in + fb_lp_ * feedback_));
   wrapInc(&write_, kMaxDelay);
 
   *left = clamp1(l);

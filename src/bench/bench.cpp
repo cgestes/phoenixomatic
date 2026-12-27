@@ -285,6 +285,7 @@ void benchOsc(Runner& r) {
   for (int i = 0; i < kOscModRows; ++i) {
     mods[i].value = 0.3f;
     mods[i].amount = 0.2f;
+    mods[i].row = static_cast<uint8_t>(i);
     mods[i].mode = static_cast<uint8_t>(i % 8);
   }
   osc.setWave(WAVE_SIN);

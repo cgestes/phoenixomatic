@@ -69,7 +69,60 @@ This has now cost three separate investigations:
 
 When a measurement comes back as *exactly* zero difference, suspect the test.
 
+## Why it was over 100%, and what fixed it
+
+Two causes, and only one of them is arithmetic.
+
+**Instruction cache.** The S3 has 16 KB of it, shared by both cores, in front
+of code that lives in flash. The boot patch's per-sample path alone touched
+16.4 KB, and a UI redraw on the other core throws it out. That is why the
+device numbers below grow so much faster than the sum of their units: `all
+stages wet` measured 59913 cycles, of which about 14000 is arithmetic.
+
+So **anything that runs per sample, or per parameter stride, is marked
+`PHX_HOT`** (`audio_config.h`), which puts it in internal RAM where nothing can
+evict it. It must not call out to flash either: no libm, no unmarked setter.
+Check with `objdump` on the firmware ELF rather than by reading -- two were
+missed by reading. It costs RAM one for one (36.6 KB), paid for by keeping the
+looper and delay buffers as int16 on the device (`SampleStore`), which gave
+back 87 KB.
+
+**Work nobody hears.** The panel is read once a block in `settleBlock()`, not
+once a sample, and modes without a clock do not run the function generators or
+the sequencers at all -- every row they feed is already switched off there.
+
+No divides and no libm per sample: this part has no divide instruction. Use
+`fastRecip`, `fineExp2`, `fineTanh`, `sinTurns` and friends in `dsp_math.h`.
+
+`build_opt.h` beside the sketch makes every build -O2, the IDE's included.
+
+Modelled cycles per sample, both at -O2 (budget 10884):
+
+| patch | before | flash misses | after |
+|---|---|---|---|
+| boot | 8731 | 1.8 | 2561 (24%) |
+| ADVANCED, all voices | 10180 | 23 | 3849 (35%) |
+| every voice, effect and mod row, PLATE | 18230 | 147 | 7493 (69%) |
+| same, COMB and SHIMMER with one layer | 19066 | 289 | 8500 (78%) |
+| same, SHIMMER with all six layers | 21922 | 289 | 10512 (97%) |
+
+"Before" excludes the misses, which come on top; "after" has 0.1 a sample.
+
+**These are from a simulator, not the device**: the cross-compiled code under
+QEMU with a pipeline and cache model that matched most units in `device.txt`
+within about 7%. It does not model the data cache, or the UI running alongside.
+Replace the table with header readings when there are some.
+
+**Comparing sound.** A rounding-sized change moves an oscillator edge by one
+sample, which reads as -35 dB of error and is nothing. The fair test is to
+nudge the *old* build's tuning by 1e-7 and ask whether new-vs-old is any worse
+than old-vs-old.
+
 ## What the device costs, measured
+
+**Taken before the work above.** Read it for what things cost relative to each
+other, not as today's load.
+
 
 `bench_results/device.txt` is the table; `src/bench/` is how it is made. One
 sample at 22050 Hz on a 240 MHz core is **10884 cycles**, and that is the whole
@@ -91,7 +144,8 @@ anything downstream reads them. The desktop profiler put `render`'s self time
 at 27%; on the device the same code is three quarters of the cost, because it
 is bulk load-store work and this part is bad at that.
 
-That is where the remaining work is. Not in the voice.
+A good part of that gap turned out to be flash misses rather than glue; see
+above.
 
 **The transcendental multiplier, measured rather than guessed** (cycles):
 
@@ -109,18 +163,20 @@ That is where the remaining work is. Not in the voice.
 the oscillator waveform barely moved the load. SIN over SQR is 180 cycles on
 top of an `exp2f` that ran regardless.
 
-**The heavy effects are mutually exclusive on this hardware.** PLATE is 4115
+**The heavy effects were mutually exclusive on this hardware.** PLATE was 4115
 cycles (38% of a sample), ENSEMBLE 2647 (24%), ROOM and SHIMMER ~2510 (23%),
-GRAIN at full density 1855 (17%), COMB 1662 (15%) against SVF's 267. Two of
-these can run together; all of them cannot, and no micro-optimisation changes
-that. `engine/all stages wet` at 550% is the proof.
+GRAIN at full density 1855 (17%), COMB 1662 (15%) against SVF's 267. This used
+to say no micro-optimisation would change that, with `engine/all stages wet` at
+550% as the proof. The proof was mostly flash misses: modelled, PLATE went 3707
+to 1035, ENSEMBLE 2437 to 576 and COMB 1587 to 242, and they fit together.
 
 **The UI is 16.9 ms for a full redraw and identical on every page** -- 15.97 to
 16.95 ms across all sixteen. Flat like that means it is not the drawing, it is
 the panel push: 240x135x2 bytes over SPI is about what 16.9 ms buys. It is 42%
 of a core at 25 fps, but on the *other* core from the audio task.
 
-**This board has no PSRAM.** The engine is 272132 bytes and the largest free
+**This board has no PSRAM.** The engine was 272132 bytes (184832 now, with 36.6
+KB more code in RAM: about 50 KB freed in all) and the largest free
 internal block after the UI is 270324, so it fits only because nothing else
 asks for anything. 7 KB of extra statics was enough to make `setup()` bail at
 "no room for the engine" -- which presents as a working UI with no sound,
@@ -172,6 +228,9 @@ bool already sitting in a member. Replaced with a pointer table built once per
 machine mode (`buildGateTable`), with the hidden-gate substitution folded in.
 The read stays live, so a source computed later in the sample still reports
 this sample's value. Now **0%** — inlined away entirely.
+
+Since then the flags are bits in one word (`edges_`) and the table holds bit
+numbers, so `measureGates()` is one test on nearly every sample.
 
 ### A muted filter cost full price
 

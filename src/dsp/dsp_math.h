@@ -7,6 +7,9 @@
 #pragma once
 
 #include <cmath>
+#include <cstdint>
+
+#include "audio_config.h"   // PHX_EMBEDDED: fastRecip must agree everywhere
 
 inline constexpr float kPi = 3.14159265f;
 inline constexpr float kTwoPi = 6.28318531f;
@@ -69,11 +72,129 @@ inline float fastExp2(float x) {
   return p * u.f;
 }
 
+// One over x, for positive x.
+//
+// The S3's FPU has no divide instruction: a `/` is a call into ROM costing 61
+// cycles, measured, and the boot patch made twenty-eight of them a sample. A
+// guess taken from the exponent bits and three Newton steps is accurate to the
+// last bit or so and runs inline in about half that. Anywhere the divisor is a
+// constant, keep its reciprocal instead -- that is three cycles.
+inline float fastRecip(float x) {
+#if defined(PHX_EMBEDDED)
+  union { float f; int32_t i; } u;
+  u.f = x;
+  u.i = 0x7EF127EA - u.i;
+  float r = u.f;
+  r = r * (2.0f - x * r);
+  r = r * (2.0f - x * r);
+  r = r * (2.0f - x * r);
+  return r;
+#else
+  return 1.0f / x;
+#endif
+}
+
 inline float fastTanh(float x) {
   if (x < -3.0f) return -1.0f;
   if (x > 3.0f) return 1.0f;
   float x2 = x * x;
-  return x * (27.0f + x2) / (27.0f + 9.0f * x2);
+  return x * (27.0f + x2) * fastRecip(27.0f + 9.0f * x2);
+}
+
+// floor(), exactly, for anything that fits in an int -- which every phase and
+// every buffer position here does. floorf is a library call of 47 cycles and
+// the FPU truncates in one instruction.
+inline float fastFloor(float x) {
+  float t = static_cast<float>(static_cast<int>(x));
+  return t > x ? t - 1.0f : t;
+}
+
+// The fractional part, 0 <= f < 1. Exact in the same sense.
+inline float fract(float x) { return x - fastFloor(x); }
+
+// sin(2 pi t) for a phase t in 0..1. Folded onto a quarter turn and a
+// seventh-order polynomial, 6e-7 from the real thing: a hundred and twenty
+// decibels down, which is the noise floor of a float in this machine.
+inline float sinTurns(float t) {
+  float q = t - 0.5f;                       // -0.5..0.5, and the sign flips
+  if (q > 0.25f) q = 0.5f - q;
+  else if (q < -0.25f) q = -0.5f - q;
+  float q2 = q * q;
+  return -q * (6.283164046f +
+               q2 * (-41.33714236f + q2 * (81.34076409f - q2 * 70.99335575f)));
+}
+
+// The same for a phase in -1..1, so a signal can be used as an angle.
+inline float sinSigned(float t) { return sinTurns(t < 0.0f ? t + 1.0f : t); }
+
+// round(), halves away from zero, as the library has it.
+inline float roundAway(float x) {
+  return static_cast<float>(static_cast<int>(x < 0.0f ? x - 0.5f : x + 0.5f));
+}
+
+// tan(pi t) for t in 0..0.45, which is what a bilinear filter wants: t is the
+// corner as a fraction of the sample rate.
+inline float tanHalfTurns(float t) {
+  float q = t * 0.5f;                       // in turns, 0..0.225
+  float q2 = q * q;
+  float s = q * (6.283164046f +
+                 q2 * (-41.33714236f + q2 * (81.34076409f - q2 * 70.99335575f)));
+  float c = 0.9999999538f +
+            q2 * (-19.73917151f +
+                  q2 * (64.93459501f + q2 * (-85.24042088f + q2 * 56.24300177f)));
+  return s * fastRecip(c);
+}
+
+// fastExp2 with two more terms: 1.2e-7 rather than 1.5e-4. For coefficients
+// that sit next to one, where the error that matters is not in the number but
+// in its distance from unity -- a feedback gain, a decay per sample.
+inline float fineExp2(float x) {
+  if (x < -126.0f) return 0.0f;
+  if (x > 126.0f) return 3.4028235e38f;
+  int e = static_cast<int>(x);
+  if (x < 0.0f && static_cast<float>(e) != x) --e;
+  float f = x - static_cast<float>(e);
+  float p = 1.0f +
+            f * (0.6931524722f +
+                 f * (0.2401528001f +
+                      f * (0.05583595069f +
+                           f * (0.008973348383f + f * 0.001885310734f))));
+  union { float f; int32_t i; } u;
+  u.i = static_cast<int32_t>(e + 127) << 23;
+  return p * u.f;
+}
+inline constexpr float kLog2E = 1.44269504f;
+inline float fineExp(float x) { return fineExp2(x * kLog2E); }
+
+// log2 of a positive, normal x, to 3e-7.
+inline float fastLog2(float x) {
+  union { float f; int32_t i; } u;
+  u.f = x;
+  // Split so the mantissa lands in 0.707..1.414, centred on one.
+  int32_t e = (u.i - 0x3F3504F3) >> 23;
+  u.i -= e * (1 << 23);
+  float m = u.f - 1.0f;
+  float p = m * (1.442699728f +
+                 m * (-0.7213758775f +
+                      m * (0.4804649388f +
+                           m * (-0.3589616711f +
+                                m * (0.297263837f +
+                                     m * (-0.2726995622f + m * 0.1706318486f))))));
+  return static_cast<float>(e) + p;
+}
+
+// x to the k, for x above zero.
+inline float fastPow(float x, float k) { return fineExp2(k * fastLog2(x)); }
+inline float fastSqrt(float x) { return x <= 1e-30f ? 0.0f : fastPow(x, 0.5f); }
+
+// tanh for the places where its shape was the library's and should stay so.
+// fastTanh above is a different curve on purpose; this one is the same curve
+// to within 1e-6.
+inline float fineTanh(float x) {
+  if (x > 9.0f) return 1.0f;
+  if (x < -9.0f) return -1.0f;
+  float e = fineExp2(x * (2.0f * kLog2E));
+  return (e - 1.0f) * fastRecip(e + 1.0f);
 }
 
 inline float clamp1(float v) { return v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v); }

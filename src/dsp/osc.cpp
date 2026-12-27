@@ -18,13 +18,14 @@ constexpr float kExpOctaves = kOctavesFullScale;
 // Linear FM is not volts-per-octave, but full scale should still mean full
 // scale: ten times the base frequency at full travel.
 constexpr float kLinDepth = kOctavesFullScale;
-// One-pole highpass coefficient for AC coupling, ~2 Hz at 22050.
-constexpr float kDcCoeff = 0.9994f;
-
 }  // namespace
 
 void OscVoice::init(float sample_rate) {
   sample_rate_ = sample_rate > 1.0f ? sample_rate : 22050.0f;
+  inv_rate_ = 1.0f / sample_rate_;
+  // Stay under Nyquist in both directions: a runaway row should scream, not
+  // alias into mush.
+  nyquist_ = sample_rate_ * 0.48f;
   reset();
 }
 
@@ -37,16 +38,16 @@ void OscVoice::reset() {
 void OscVoice::setWave(uint8_t wave) { wave_ = wave < WAVE_COUNT ? wave : 0; }
 void OscVoice::setBaseHz(float hz) { base_hz_ = hz < 0.01f ? 0.01f : hz; }
 
-float OscVoice::shape(float p) const {
+inline float OscVoice::shape(float p) const {
   switch (wave_) {
-    case WAVE_SIN: return std::sin(p * kTwoPi);
+    case WAVE_SIN: return sinTurns(p);
     case WAVE_TRI: return 4.0f * std::fabs(p - 0.5f) - 1.0f;
     case WAVE_SAW: return p * 2.0f - 1.0f;
     default:       return p < 0.5f ? 1.0f : -1.0f;
   }
 }
 
-float OscVoice::process(const ModInput* mods, int count) {
+PHX_HOT float OscVoice::process(const ModInput* mods, int count) {
   float exp_octaves = 0.0f;  // exponential FM, in octaves
   float lin = 0.0f;          // linear FM, as a multiple of the base frequency
   float pm = 0.0f;           // phase offset, applied at read time
@@ -56,9 +57,6 @@ float OscVoice::process(const ModInput* mods, int count) {
   if (count > 8) count = 8;
   for (int i = 0; i < count; ++i) {
     const ModInput& m = mods[i];
-    // Track the source's DC even when the row is off, so switching it back on
-    // does not thump.
-    dc_[i] = dc_[i] * kDcCoeff + m.value * (1.0f - kDcCoeff);
     if (m.amount == 0.0f) continue;
 
     float a = m.amount;
@@ -71,7 +69,8 @@ float OscVoice::process(const ModInput* mods, int count) {
       case MOD_FM_AC:
         // Same depth with the source's DC removed, so the oscillator stays
         // where it was tuned however far the source drifts.
-        exp_octaves += a * (v - dc_[i]) * kExpOctaves;
+        trackDc(m.row, v, kDcCoeff);
+        exp_octaves += a * (v - dc_[m.row]) * kExpOctaves;
         break;
       case MOD_FM_LIN:
         lin += a * v * kLinDepth;
@@ -121,18 +120,16 @@ float OscVoice::process(const ModInput* mods, int count) {
   // and runs the wave backwards, which is the whole difference between them.
   if (!through_zero && hz < 0.0f) hz = 0.0f;
 
-  // Stay under Nyquist in both directions: a runaway row should scream, not
-  // alias into mush.
-  float nyquist = sample_rate_ * 0.48f;
-  if (hz > nyquist) hz = nyquist;
-  if (hz < -nyquist) hz = -nyquist;
+  if (hz > nyquist_) hz = nyquist_;
+  if (hz < -nyquist_) hz = -nyquist_;
 
-  phase_ += hz / sample_rate_;
-  // Handles negative increments too, which is what through-zero needs.
-  phase_ -= std::floor(phase_);
+  phase_ += hz * inv_rate_;
+  // Less than half a turn a sample either way, so one step always brings it
+  // back. Both ways, because through-zero runs it backwards.
+  if (phase_ >= 1.0f) phase_ -= 1.0f;
+  else if (phase_ < 0.0f) phase_ += 1.0f;
 
-  float read = phase_ + pm;
-  read -= std::floor(read);
+  const float read = pm == 0.0f ? phase_ : fract(phase_ + pm);
 
   out_ = clamp1(shape(read) * gain);
   return out_;

@@ -54,17 +54,28 @@ class PhoenixEngine {
 
  private:
   void applyParams();
+  void settleBlock();
   void publishBus();
   // True if `gate_src` has a rising edge this sample.
   static bool anyModActive(const ModRow* rows, int count, uint8_t dest);
-  // One indirect load. measureGates alone asks ten times a sample, and every
-  // ask used to run the mode's hidden-gate substitution and then a nine-way
-  // switch to read a bool already sitting in a member -- 4.7% of the render,
-  // measured. The table folds the substitution in and is rebuilt only when the
-  // machine mode changes; the read stays live, so a source computed later in
-  // the sample still reports this sample's value rather than the last one's.
+  // One shift. Every gate source is a bit in one word, so asking whether any
+  // of several fired -- which is what the sequencers, the drums and the period
+  // counters all want to know, nearly always to be told no -- is one AND
+  // rather than one question each.
+  //
+  // The mode's hidden-gate substitution is folded into a table of bit numbers,
+  // rebuilt only when the machine mode changes. The word stays live: a source
+  // computed later in the sample still reports this sample's value rather than
+  // the last one's.
   bool gateEdge(uint8_t gate_src) const {
-    return gate_src < GATE_COUNT ? *gate_edge_ptr_[gate_src] : false;
+    return gate_src < GATE_COUNT && ((edges_ >> gate_bit_[gate_src]) & 1u);
+  }
+  // That source as a mask, for asking about several at once.
+  uint32_t gateMask(uint8_t gate_src) const {
+    return gate_src < GATE_COUNT ? 1u << gate_bit_[gate_src] : 0u;
+  }
+  void setEdge(uint8_t gate, bool on) {
+    edges_ = (edges_ & ~(1u << gate)) | (static_cast<uint32_t>(on) << gate);
   }
   void buildGateTable();
   // That source's period in milliseconds, or 0 if it has not pulsed twice yet.
@@ -101,11 +112,16 @@ class PhoenixEngine {
   void tickClock();
   void tickSequencers();
   void tickDrums();
+  void tickFuncs();
+  void tickSequencerCv();
+  void tickFilter(float* stage);
+  void publishBlock(size_t frames);
   uint32_t rng();
   float randUnit();
 
   PhoenixModel& model_;
   float sample_rate_;
+  float inv_rate_ = 1.0f / 22050.0f;
 
   ChaosOsc chaos_[2];
   OscVoice osc_[2];
@@ -124,6 +140,10 @@ class PhoenixEngine {
   // no mono wet to mix back in and has to run twice or silently mono the
   // signal the moment it is moved after something stereo.
   Dirt dirt_r_;
+  // Nothing stereo upstream of DIRT in this chain, so the two instances are
+  // being fed the same number and one of them can answer for both.
+  bool dirt_mono_in_ = false;
+  bool dirt_twin_ = false;
   Fx fx_;
   Looper looper_;
   int glitch_hold_ = 0;
@@ -144,19 +164,59 @@ class PhoenixEngine {
   float delay_mix_ = 0.0f;
   float space_mix_ = 0.0f;
   float grain_mix_ = 0.0f;
+  float grain_ratio_ = 1.0f;
+  float glitch_len_ = 90.0f;
+  float glitch_chance_ = 0.0f;
+  float glitch_mix_ = 0.0f;
 
-  // See gateEdge. Pointers into the edge flags below, indexed by GateSource.
-  const bool* gate_edge_ptr_[GATE_COUNT] = {};
+  // See gateEdge. One bit per GateSource, and which bit each source reads once
+  // the mode has had its say.
+  uint32_t edges_ = 0;
+  uint8_t gate_bit_[GATE_COUNT] = {};
   uint8_t gate_table_mode_ = 0xFF;
+
+  // --- settled once a block ---------------------------------------------------
+  // What the panel says, boiled down to what the sample loop has to do about
+  // it. Nothing here can change inside a block except by somebody pressing a
+  // key, and a key press landing eleven milliseconds late is not a thing
+  // anyone can hear -- while asking the panel the same forty questions on
+  // every one of those samples was most of the render.
+  struct LiveRow {
+    float amount;
+    uint8_t src;
+    uint8_t mode;
+  };
+  ModInput osc_rows_[2][kOscModRows];   // only the rows doing something
+  uint8_t osc_src_[2][kOscModRows] = {};
+  int osc_count_[2] = {0, 0};
+  uint8_t osc_ac_[2] = {0, 0};          // rows keeping their own mean, as bits
+  LiveRow comp_rows_[kCompModRows];
+  int comp_count_ = 0;
+  LiveRow seq_rows_[2][kSeqModRows];    // the ones aimed at CV
+  int seq_count_[2] = {0, 0};
+  float osc_gain_[2] = {0.0f, 0.0f};    // level and mute together
+  float comp_gain_ = 0.0f;
+  float drum_gain_[kDrumVoices] = {};
+  uint8_t route_[8] = {};               // indexed by Instrument
+  uint8_t chain_[kChainStages] = {};
+  bool stage_live_[kChainStages] = {};  // indexed by the effect, not the position
+  bool glitch_live_ = false;
+  bool grain_live_ = false;
+  bool filter_live_ = false;
+  // The mode has a clock, and with it the sequencers and the generators. Where
+  // it does not they are hidden, every row they feed is switched off, and
+  // running them was a fifth of the render spent on nobody.
+  bool clocked_ = false;
+  float clk_inc_ = 0.0f;
+  float func_trace_inc_[kFuncGens] = {};
+  int func_every_[kFuncGens] = {1, 1};
+  uint32_t seq_gates_ = 0;
+  uint32_t drum_gates_ = 0;
 
   // Comparator — the time base.
   bool comp_gt_ = false;
-  bool comp_gt_prev_ = false;
-  bool gt_edge_ = false;
-  bool osc_edge_[2] = {false, false};
   bool osc_prev_[2] = {false, false};
-  bool rung_edge_[2] = {false, false};
-  bool lt_edge_ = false;
+  float comp_a_ = 0.0f, comp_b_ = 0.0f;   // for the COMP page's trace
   float comp_out_ = 0.0f;
   // Samples since the last rising edge. Measuring the gap resolves a 4 Hz
   // comparator, which counting edges in a fixed window does not.
@@ -172,8 +232,6 @@ class PhoenixEngine {
   // those. Outputs are one-sample pulses, and the hold counters exist only so
   // the UI's LEDs last long enough for an eye to catch them.
   float clk_phase_ = 0.0f;
-  bool clk_edge_ = false;
-  bool clk_div_edge_[kClockDividers] = {false};
   int clk_div_count_[kClockDividers] = {0};
   int clk_hold_ = 0;
   int clk_div_hold_[kClockDividers] = {0};
@@ -188,7 +246,12 @@ class PhoenixEngine {
   // GLITCH already worked this way and it was the better of the two
   // mechanisms: FUNC computed its length from BPM and the divider, which is
   // only correct for real clocks and only in ADVANCED.
-  int gate_gap_[GATE_COUNT] = {};
+  //
+  // The time of the last pulse rather than a counter per source: ten counters
+  // stepped every sample say the same thing as one clock read when it matters.
+  uint32_t now_ = 0;
+  uint32_t gate_last_[GATE_COUNT] = {};
+  uint32_t gap_max_ = 22050u * 30u;   // past this it is a silence, not a period
   int gate_period_[GATE_COUNT] = {};
   int glitch_gap_ = 0;
   int glitch_period_ = 0;

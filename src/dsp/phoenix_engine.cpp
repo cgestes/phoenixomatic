@@ -14,20 +14,25 @@ namespace {
 // How far the filter's bank can drag the cutoff at full travel.
 constexpr float kFilterModOctaves = kOctavesFullScale;
 
+// The oscillators' DC pole, for a step of kChaosStride samples: rows that are
+// off have their mean kept warm at that rate rather than every sample.
+constexpr float powInt(float x, int n) { return n <= 0 ? 1.0f : x * powInt(x, n - 1); }
+constexpr float kDcStride = powInt(OscVoice::kDcCoeff, kChaosStride);
+
 // 0…100 onto -1…+1. The halves are exact, so at RANGE 2 — the default — the
 // full width of the step scale lands on the bus with nothing clamped off
 // either end, and RANGE is a straight scaler either side of that.
 inline float noteToBus(int8_t note) {
-  return (static_cast<float>(note) - static_cast<float>(kSeqNoteMid)) /
-         (static_cast<float>(kSeqNoteMax - kSeqNoteMin) * 0.5f);
+  constexpr float kPerNote =
+      1.0f / (static_cast<float>(kSeqNoteMax - kSeqNoteMin) * 0.5f);
+  return (static_cast<float>(note) - static_cast<float>(kSeqNoteMid)) * kPerNote;
 }
 
 }  // namespace
 
 PhoenixEngine::PhoenixEngine(PhoenixModel& model, float sample_rate)
     : model_(model) {
-  // Before anything can ask: gateEdge is a table lookup now, and an empty
-  // table is a null dereference rather than a wrong answer.
+  // Before anything can ask.
   buildGateTable();
   setSampleRate(sample_rate);
 }
@@ -39,6 +44,7 @@ PhoenixEngine::PhoenixEngine(PhoenixModel& model, float sample_rate)
 // for the old rate and means nothing at the new one.
 void PhoenixEngine::setSampleRate(float sample_rate) {
   sample_rate_ = sample_rate > 1.0f ? sample_rate : 22050.0f;
+  inv_rate_ = 1.0f / sample_rate_;
   model_.sample_rate = sample_rate_;
   {
   for (int i = 0; i < 2; ++i) {
@@ -67,14 +73,14 @@ void PhoenixEngine::setSampleRate(float sample_rate) {
   }
 }
 
-uint32_t PhoenixEngine::rng() {
+PHX_HOT uint32_t PhoenixEngine::rng() {
   rng_state_ ^= rng_state_ << 13;
   rng_state_ ^= rng_state_ >> 17;
   rng_state_ ^= rng_state_ << 5;
   return rng_state_;
 }
 
-float PhoenixEngine::randUnit() {
+PHX_HOT float PhoenixEngine::randUnit() {
   return static_cast<float>(rng() >> 8) * (1.0f / 16777216.0f);
 }
 
@@ -87,7 +93,8 @@ void PhoenixEngine::applyParams() {
     dirt_r_.setMode(model_.dirt.mode);
     looper_.setGlitchReverse(model_.glitch.reverse);
     looper_.setGlitchPitch(shimmerRatio(model_.glitch.pitch));
-    looper_.setGrainPitch(shimmerRatio(model_.grain.pitch));
+    grain_ratio_ = shimmerRatio(model_.grain.pitch);
+    looper_.setGrainPitch(grain_ratio_);
     fx_.setMode(model_.fx.mode);
   }
 
@@ -131,7 +138,7 @@ void PhoenixEngine::applyParams() {
     float ratio = static_cast<float>(clampRatioTerm(o.mult)) /
                   static_cast<float>(clampRatioTerm(o.div));
     float hz = kRootHz * ratio *
-               std::exp2(static_cast<float>(o.dtune) / 1200.0f + model_.rate_offset);
+               fineExp2(static_cast<float>(o.dtune) / 1200.0f + model_.rate_offset);
     osc_[i].setBaseHz(hz);
   }
   for (int i = 0; i < kDrumVoices; ++i) {
@@ -141,7 +148,7 @@ void PhoenixEngine::applyParams() {
   filter_.setType(model_.filter.type);
 }
 
-void PhoenixEngine::publishBus() {
+PHX_HOT void PhoenixEngine::publishBus() {
   bus_[SRC_CHA] = chaos_[0].out(model_.chaos[0].pick);
   bus_[SRC_CHB] = chaos_[1].out(model_.chaos[1].pick);
   bus_[SRC_OS1] = osc_[0].value();
@@ -168,16 +175,6 @@ bool PhoenixEngine::anyModActive(const ModRow* rows, int count, uint8_t dest) {
 
 void PhoenixEngine::buildGateTable() {
   gate_table_mode_ = model_.machine_mode;
-  const bool* src[GATE_COUNT];
-  src[GATE_CMP_GT] = &gt_edge_;
-  src[GATE_CMP_LT] = &lt_edge_;
-  src[GATE_CLK] = &clk_edge_;
-  src[GATE_CLK_1] = &clk_div_edge_[0];
-  src[GATE_CLK_2] = &clk_div_edge_[1];
-  src[GATE_OSC1] = &osc_edge_[0];
-  src[GATE_OSC2] = &osc_edge_[1];
-  src[GATE_RUNG_A] = &rung_edge_[0];
-  src[GATE_RUNG_B] = &rung_edge_[1];
   // A gate the current mode does not have never fires, and a module waiting on
   // one is a module that has silently stopped -- a rungler frozen mid-pattern,
   // a drum that quit, and nothing on the panel to say why. Substituted here
@@ -185,31 +182,32 @@ void PhoenixEngine::buildGateTable() {
   // BENJOLIN and comes back when you switch out of it.
   for (int g = 0; g < GATE_COUNT; ++g) {
     const uint8_t gate = static_cast<uint8_t>(g);
-    gate_edge_ptr_[g] = gateHidden(gate, gate_table_mode_) ? src[GATE_CMP_GT]
-                                                          : src[g];
+    gate_bit_[g] = gateHidden(gate, gate_table_mode_)
+                       ? static_cast<uint8_t>(GATE_CMP_GT)
+                       : gate;
   }
 }
 
 // One pass a sample, after the edges for this sample are known.
-void PhoenixEngine::measureGates() {
-  for (int g = 0; g < GATE_COUNT; ++g) {
-    ++gate_gap_[g];
-    if (!gateEdge(static_cast<uint8_t>(g))) continue;
+PHX_HOT void PhoenixEngine::measureGates() {
+  ++now_;
+  // One look at the word, then only at the bits that are in it.
+  for (uint32_t e = edges_; e; e &= e - 1) {
+    const int g = __builtin_ctz(e);
+    const uint32_t gap = now_ - gate_last_[g];
+    gate_last_[g] = now_;
     // Two pulses make a period; the first one only starts the clock.
-    if (gate_gap_[g] > 1 && gate_gap_[g] < static_cast<int>(sample_rate_) * 30) {
-      gate_period_[g] = gate_gap_[g];
-    }
-    gate_gap_[g] = 0;
+    if (gap > 1 && gap < gap_max_) gate_period_[g] = static_cast<int>(gap);
   }
 }
 
-float PhoenixEngine::gatePeriodMs(uint8_t gate_src) const {
+PHX_HOT float PhoenixEngine::gatePeriodMs(uint8_t gate_src) const {
   if (gate_src >= GATE_COUNT) return 0.0f;
-  int n = gate_period_[gate_src];
-  return n > 0 ? static_cast<float>(n) * 1000.0f / sample_rate_ : 0.0f;
+  int n = gate_period_[gate_bit_[gate_src]];
+  return n > 0 ? static_cast<float>(n) * 1000.0f * inv_rate_ : 0.0f;
 }
 
-float PhoenixEngine::mainPeriodMs() const {
+PHX_HOT float PhoenixEngine::mainPeriodMs() const {
   // The clock if the mode has one, the comparator otherwise. A Benjolin has no
   // tempo, but it does have a pulse, and locking a delay to it is the same
   // idea -- which is the whole reason this is measured rather than computed.
@@ -218,10 +216,8 @@ float PhoenixEngine::mainPeriodMs() const {
   return p;
 }
 
-void PhoenixEngine::tickClock() {
-  clk_edge_ = false;
-  clk_div_edge_[0] = false;
-  clk_div_edge_[1] = false;
+PHX_HOT void PhoenixEngine::tickClock() {
+  edges_ &= ~((1u << GATE_CLK) | (1u << GATE_CLK_1) | (1u << GATE_CLK_2));
 
   // BENJOLIN has no clock. Held at rest rather than merely ignored, so
   // switching modes does not resume mid-bar from wherever it was left.
@@ -232,17 +228,14 @@ void PhoenixEngine::tickClock() {
     return;
   }
 
-  float bpm = model_.clock.bpm;
-  if (bpm < kBpmMin) bpm = kBpmMin;
-  if (bpm > kBpmMax) bpm = kBpmMax;
-  clk_phase_ += clockHz(bpm) / sample_rate_;
+  clk_phase_ += clk_inc_;
   if (clk_phase_ < 1.0f) return;
 
   // Subtract rather than zero: at 300 BPM a sixteenth is still 1100 samples, so
   // this never wraps twice, but keeping the remainder is what stops the tempo
   // being quantised to whole samples.
   clk_phase_ -= 1.0f;
-  clk_edge_ = true;
+  setEdge(GATE_CLK, true);
   clk_hold_ = led_hold_samples_;
   ++model_.clock.step;
 
@@ -253,14 +246,15 @@ void PhoenixEngine::tickClock() {
     if (div < 1) div = 1;
     if (div > kClockDivMax) div = kClockDivMax;
     if ((clk_div_count_[i] % div) == 0) {
-      clk_div_edge_[i] = true;
+      setEdge(static_cast<uint8_t>(GATE_CLK_1 + i), true);
       clk_div_hold_[i] = led_hold_samples_;
     }
     if (++clk_div_count_[i] >= div) clk_div_count_[i] = 0;
   }
 }
 
-void PhoenixEngine::tickSequencers() {
+PHX_HOT void PhoenixEngine::tickSequencers() {
+  if (!(edges_ & seq_gates_)) return;
   for (int v = 0; v < 2; ++v) {
     Seq& s = model_.seq[v];
     if (!gateEdge(s.clock_src)) continue;
@@ -294,11 +288,17 @@ void PhoenixEngine::tickSequencers() {
       }
     }
     s.step = seq_step_[v];
-    seq_slew_[v] = slew_target;
+    // The pole that goes with it, worked out on the step that changes it
+    // rather than on every sample until the next one.
+    seq_slew_[v] =
+        slew_target > 0.001f
+            ? 1.0f - fineExp(-fastRecip(slew_target * 0.25f * sample_rate_ + 1.0f))
+            : 0.0f;
   }
 }
 
-void PhoenixEngine::tickDrums() {
+PHX_HOT void PhoenixEngine::tickDrums() {
+  if (!(edges_ & drum_gates_)) return;
   for (int i = 0; i < kDrumVoices; ++i) {
     Drum& d = model_.drum[i];
     if (!gateEdge(d.trig_src)) continue;
@@ -323,12 +323,8 @@ void PhoenixEngine::tickDrums() {
 // stage panned -- put SPACE first and DELAY second and the reverb's stereo
 // still survives the delay.
 
-void PhoenixEngine::stageDirt(float* l, float* r) {
-#if PHX_NO_EFFECTS
-  (void)l; (void)r; return;
-#endif
+PHX_HOT void PhoenixEngine::stageDirt(float* l, float* r) {
   const DirtState& dt = model_.dirt;
-  if (dt.mix <= 0.0f && !anyModActive(dt.mod, kDirtModRows, DIDEST_MIX)) return;
   if (params_due_) {
   float drv = dt.drive, cru = dt.crush, dwn = dt.down, dmix = dt.mix;
   float wid = dt.width;
@@ -356,26 +352,24 @@ void PhoenixEngine::stageDirt(float* l, float* r) {
   float dr = drv * (1.0f - w * 0.55f);
   dirt_.setDrive(dl);    dirt_.setCrush(cru);
   dirt_.setDownsample(dwn); dirt_.setMix(dmix);
-  dirt_r_.setDrive(dr);  dirt_r_.setCrush(cru);
-  dirt_r_.setDownsample(dwn); dirt_r_.setMix(dmix);
+  // Both channels the same going in, and both driven the same: then the second
+  // instance is going to work out the first one's answer. Known from the chain
+  // rather than by comparing the samples, because a stereo signal's channels
+  // cross all the time and a crossing is not a reason to swap states.
+  const bool twin = dirt_mono_in_ && w <= 0.0f;
+  if (dirt_twin_ && !twin) dirt_r_ = dirt_;   // pick up where the left one is
+  dirt_twin_ = twin;
+  if (!twin) {
+    dirt_r_.setDrive(dr);  dirt_r_.setCrush(cru);
+    dirt_r_.setDownsample(dwn); dirt_r_.setMix(dmix);
+  }
   }
   *l = dirt_.process(*l);
-  *r = dirt_r_.process(*r);
+  *r = dirt_twin_ ? *l : dirt_r_.process(*r);
 }
 
-void PhoenixEngine::stageFx(float* l, float* r) {
-#if PHX_NO_EFFECTS
-  (void)l; (void)r; return;
-#endif
+PHX_HOT void PhoenixEngine::stageFx(float* l, float* r) {
   const FxState& fx = model_.fx;
-  // Nothing audible, nothing computed.
-  //
-  // Every stage ran at full cost whatever its mix, which on a desktop is
-  // invisible and on this part is most of the budget: a reverb nobody can hear
-  // was costing exactly as much as one they can. The tail is lost when the mix
-  // goes to zero and starts again from silence when it comes back, which is
-  // the price and is worth it.
-  if (fx.mix <= 0.0f && !anyModActive(fx.mod, kFxModRows, FDEST_MIX)) return;
   if (params_due_) {
   float rate = fx.rate, depth = fx.depth, feed = fx.feedback, fmix = fx.mix;
   for (int i = 0; i < kFxModRows; ++i) {
@@ -393,7 +387,8 @@ void PhoenixEngine::stageFx(float* l, float* r) {
   // The sweep, locked or free. Same rule as everywhere else: a ratio to the
   // pulse the machine already has, measured rather than assumed.
   float fp = fx.sync.sync ? mainPeriodMs() : 0.0f;
-  fx_.setRate(fp > 0.0f ? 1000.0f / (fp * clockRatioValue(fx.sync.ratio)) : rate);
+  fx_.setRate(fp > 0.0f ? 1000.0f * fastRecip(fp * clockRatioValue(fx.sync.ratio))
+                        : rate);
   fx_.setDepth(depth);
   fx_.setFeedback(feed);
   // Its own mix is bypassed and done here instead, against the incoming
@@ -413,29 +408,19 @@ void PhoenixEngine::stageFx(float* l, float* r) {
   *r = *r * (1.0f - m01) + wr * m01;
 }
 
-void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
-#if PHX_NO_EFFECTS
-  (void)l; (void)r; (void)written; return;
-#endif
+PHX_HOT void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
   // One recorder, two readers, running whether or not either is switched on --
   // so turning one up replays audio that is already there rather than a second
   // of silence. GLITCH and GRAIN are one chain stage for the same reason they
   // are one routing entry: they cannot be on opposite sides of their own
   // buffer.
-  const bool glitch_live =
-      model_.glitch.mix > 0.0f ||
-      anyModActive(model_.glitch.mod, kGlitchModRows, GDEST_MIX);
-  const bool grain_live =
-      model_.grain.mix > 0.0f ||
-      anyModActive(model_.grain.mod, kGrainModRows, GRDEST_MIX);
-  if (!glitch_live && !grain_live) return;
-
   if (!*written) {
     looper_.write(*l, *r);
     *written = true;
   }
-  if (glitch_live) {
+  if (glitch_live_) {
     const GlitchState& gl = model_.glitch;
+    if (params_due_) {
     float len = gl.len_ms, ch = gl.chance, gmix = gl.mix;
     for (int i = 0; i < kGlitchModRows; ++i) {
       const ModRow& m = gl.mod[i];
@@ -448,7 +433,11 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
         default:           len += v * 200.0f; break;
       }
     }
-    bool edge = gateEdge(gl.gate_src);
+    glitch_len_ = len;
+    glitch_chance_ = clamp01(ch);
+    glitch_mix_ = clamp01(gmix);
+    }
+    const bool edge = gateEdge(gl.gate_src);
     // How far apart this gate's pulses are, measured rather than told. That is
     // what SYNC follows: one repeat exactly filling the gap between triggers.
     if (edge) {
@@ -456,19 +445,20 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
       glitch_gap_ = 0;
     }
     ++glitch_gap_;
-    if (gl.sync && glitch_period_ > 0) {
-      // The measured gap, times whatever fraction of it was asked for. One to
-      // one is a repeat exactly filling the gate; a half is two repeats in it,
-      // and four is a slice that outlasts four triggers.
-      len = static_cast<float>(glitch_period_) * 1000.0f / sample_rate_ *
-            clockRatioValue(gl.ratio);
+    if (edge || params_due_) {
+      float len = glitch_len_;
+      if (gl.sync && glitch_period_ > 0) {
+        // The measured gap, times whatever fraction of it was asked for. One to
+        // one is a repeat exactly filling the gate; a half is two repeats in it,
+        // and four is a slice that outlasts four triggers.
+        len = static_cast<float>(glitch_period_) * 1000.0f * inv_rate_ *
+              clockRatioValue(gl.ratio);
+      }
+      looper_.setGlitchLength(len);
     }
-    looper_.setGlitchLength(len);
-    model_.glitch.live_ms = looper_.glitchLengthMs();
-    bool take = edge && randUnit() < clamp01(ch);
+    const bool take = edge && randUnit() < glitch_chance_;
     float wl, wr;
     looper_.glitch(edge, take, &wl, &wr);
-    model_.glitch.live = looper_.glitchArmed() && clamp01(gmix) > 0.0f;
     // Only while something is actually being repeated. The looper records a
     // mono sum, and when it is not repeating it hands back that sum -- so
     // crossfading to it at any mix quietly collapsed the stereo and delayed
@@ -479,12 +469,12 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
     // It also makes MIX mean the right thing: how much of the *repeat* you
     // hear, not how much of a looper that is mostly echoing its own input.
     if (looper_.glitchArmed()) {
-      float m01 = clamp01(gmix);
+      const float m01 = glitch_mix_;
       *l = *l * (1.0f - m01) + wl * m01;
       *r = *r * (1.0f - m01) + wr * m01;
     }
   }
-  if (grain_live) {
+  if (grain_live_) {
     const GrainState& gr = model_.grain;
     if (params_due_) {
     float size = gr.size_ms, den = gr.density, spr = gr.spread, gmix = gr.mix;
@@ -503,7 +493,7 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
         default:             size += v * 100.0f; break;
       }
     }
-    looper_.setGrainPitch(shimmerRatio(gr.pitch) * fastExp2(pitch_oct));
+    looper_.setGrainPitch(grain_ratio_ * fastExp2(pitch_oct));
     float grp = gr.sync.sync ? mainPeriodMs() : 0.0f;
     if (grp > 0.0f) size = grp * clockRatioValue(gr.sync.ratio);
     looper_.setGrainSize(size);
@@ -519,12 +509,8 @@ void PhoenixEngine::stageLoop(float* l, float* r, bool* written) {
   }
 }
 
-void PhoenixEngine::stageDelay(float* l, float* r) {
-#if PHX_NO_EFFECTS
-  (void)l; (void)r; return;
-#endif
+PHX_HOT void PhoenixEngine::stageDelay(float* l, float* r) {
   const DelayState& dl = model_.delay;
-  if (dl.mix <= 0.0f && !anyModActive(dl.mod, kDelayModRows, DDEST_MIX)) return;
   const float mono = (*l + *r) * 0.5f;
   if (params_due_) {
   float octaves = 0.0f, feed = dl.feedback, damp = dl.damp, mix = dl.mix;
@@ -548,7 +534,7 @@ void PhoenixEngine::stageDelay(float* l, float* r) {
   float scale = octaves == 0.0f ? 1.0f : fastExp2(octaves);
   float dp = dl.sync.sync ? mainPeriodMs() : 0.0f;
   if (dp > 0.0f && dl.tap[0].time_ms > 1.0f) {
-    scale *= (dp * clockRatioValue(dl.sync.ratio)) / dl.tap[0].time_ms;
+    scale *= dp * clockRatioValue(dl.sync.ratio) * fastRecip(dl.tap[0].time_ms);
   }
   delay_.setTimeScale(scale);
   delay_.setFeedback(feed);
@@ -562,12 +548,8 @@ void PhoenixEngine::stageDelay(float* l, float* r) {
   *r = *r * (1.0f - m01) + wr * m01;
 }
 
-void PhoenixEngine::stageSpace(float* l, float* r) {
-#if PHX_NO_EFFECTS
-  (void)l; (void)r; return;
-#endif
+PHX_HOT void PhoenixEngine::stageSpace(float* l, float* r) {
   const SpaceState& sp = model_.space;
-  if (sp.mix <= 0.0f && !anyModActive(sp.mod, kSpaceModRows, SPDEST_MIX)) return;
   if (params_due_) {
   float size = sp.size, decay = sp.decay, damp = sp.damp, mix = sp.mix;
   for (int i = 0; i < kSpaceModRows; ++i) {
@@ -604,20 +586,340 @@ void PhoenixEngine::stageSpace(float* l, float* r) {
   *r = *r * (1.0f - m01) + wr * m01;
 }
 
-void PhoenixEngine::render(int16_t* out, size_t frames) {
-  applyParams();
+// What the panel says, settled once a block. See the note beside the fields.
+PHX_HOT void PhoenixEngine::settleBlock() {
   if (gate_table_mode_ != model_.machine_mode) buildGateTable();
+  gap_max_ = static_cast<uint32_t>(sample_rate_) * 30u;
 
-  const bool running = model_.playing;
+  clocked_ = modeHasClock(model_.machine_mode);
+  if (clocked_) {
+    float bpm = model_.clock.bpm;
+    if (bpm < kBpmMin) bpm = kBpmMin;
+    if (bpm > kBpmMax) bpm = kBpmMax;
+    clk_inc_ = clockHz(bpm) * inv_rate_;
+  } else {
+    // BENJOLIN has no clock. Held at rest rather than merely ignored, so
+    // switching modes does not resume mid-bar from wherever it was left.
+    edges_ &= ~((1u << GATE_CLK) | (1u << GATE_CLK_1) | (1u << GATE_CLK_2));
+    clk_phase_ = 0.0f;
+    clk_hold_ = 0;
+    model_.clock.step = 0;
+    for (int i = 0; i < kClockDividers; ++i) clk_div_count_[i] = 0;
+  }
+
+  for (int i = 0; i < PhoenixModel::INST_COUNT; ++i) {
+    route_[i] = static_cast<uint8_t>(route(i));
+  }
+
+  // --- the modulation rows that are doing something ------------------------
+  for (int v = 0; v < 2; ++v) {
+    const Osc& o = model_.osc[v];
+    osc_gain_[v] = o.mute ? 0.0f : o.level * 0.34f;
+    int n = 0;
+    osc_ac_[v] = 0;
+    for (int i = 0; i < kOscModRows; ++i) {
+      const ModRow& m = o.mod[i];
+      // A bypassed row keeps its amount for when it comes back, so the engine
+      // reads through active() rather than the amount alone.
+      if (!m.active()) continue;
+      osc_rows_[v][n].amount = m.amount;
+      osc_rows_[v][n].mode = m.mode;
+      osc_rows_[v][n].row = static_cast<uint8_t>(i);
+      osc_src_[v][n] = m.src;
+      if (m.mode == MOD_FM_AC) osc_ac_[v] |= static_cast<uint8_t>(1u << i);
+      ++n;
+    }
+    osc_count_[v] = n;
+  }
+
+  comp_gain_ = model_.comp.mute ? 0.0f : model_.comp.level * 0.22f;
+  comp_count_ = 0;
+  for (int i = 0; i < kCompModRows; ++i) {
+    const ModRow& m = model_.comp.mod[i];
+    // active(), not just a non-zero amount: SPACE bypasses a row while
+    // keeping its setting, and every other bank in the engine honours that.
+    // This one did not, so a switched-off row went on modulating — and in
+    // BENJOLIN mode, where its source is hidden, it did so invisibly.
+    if (!m.active()) continue;
+    comp_rows_[comp_count_++] = {m.amount, static_cast<uint8_t>(m.src), m.mode};
+  }
+
+  // Muted, or with the fader down: nothing outside the filter reads it -- not
+  // a trace, not a bus source, only the mix at the end -- so there is nothing
+  // to compute. Same bargain the effect stages take: the resonant tail is lost
+  // on the way in and starts again from the noise seed on the way out, which
+  // reaches full amplitude in 95 ms.
+  filter_live_ = !model_.filter.mute && model_.filter.level > 0.0f;
+#if PHX_NO_FILTER
+  filter_live_ = false;
+#endif
+
+  seq_gates_ = 0;
+  drum_gates_ = 0;
+  for (int i = 0; i < kDrumVoices; ++i) {
+    drum_gain_[i] = model_.drum[i].mute ? 0.0f : model_.drum[i].level * 0.8f;
+#if PHX_NO_DRUMS
+    drum_gain_[i] = 0.0f;
+#endif
+    drum_gates_ |= gateMask(model_.drum[i].trig_src);
+  }
+
+  if (clocked_) {
+    for (int v = 0; v < 2; ++v) {
+      const Seq& s = model_.seq[v];
+      seq_gates_ |= gateMask(s.clock_src);
+      seq_count_[v] = 0;
+      for (int i = 0; i < kSeqModRows; ++i) {
+        const ModRow& m = s.mod[i];
+        if (m.mode != DEST_CV || !m.active()) continue;
+        seq_rows_[v][seq_count_[v]++] = {m.amount, static_cast<uint8_t>(m.src),
+                                         m.mode};
+      }
+    }
+    for (int i = 0; i < kFuncGens; ++i) {
+      const FuncState& f = model_.func[i];
+      func_[i].setShape(f.shape);
+      func_[i].setSlope(f.slope);
+      func_[i].setSmooth(f.smooth);
+      // Locked to the clock when it is a clock that starts it, free
+      // otherwise. A shape that is supposed to land with the music should be
+      // set in ratios rather than in hertz, and doing the division in your
+      // head is not a feature.
+      float func_hz = f.rate;
+      if (gateIsClock(f.gate_src)) {
+        const float gate_hz = clockHz(model_.clock.bpm) /
+                              gateSixteenths(f.gate_src, model_.clock.div);
+        func_hz = gate_hz / clockRatioValue(f.ratio);
+      }
+      func_[i].setRate(func_hz);
+      func_[i].setMode(f.mode);
+      // In CYCLE the gate only restarts the shape -- but a shape asked to last
+      // three pulses cannot be restarted every pulse and still be three long.
+      // Measured before this: at x3 the generator never once reached its peak.
+      // So the restart lands on every ceil(ratio)th pulse, and the shape gets
+      // the length it was asked for. Below 1:1 it runs several times per pulse
+      // and every pulse realigns it, which is what you want there.
+      const int every = static_cast<int>(clockRatioValue(f.ratio) + 0.999f);
+      func_every_[i] = every < 1 ? 1 : every;
+      // Capture on the audio clock, not the 25-fps screen clock. The phase is
+      // chosen so roughly four complete shapes fill the 288-pixel trace.
+      func_trace_inc_[i] = func_hz * static_cast<float>(kFuncTraceSamples) *
+                           0.25f * inv_rate_;
+    }
+  }
+
+  // --- the chain -----------------------------------------------------------
+  // Nothing audible, nothing computed.
+  //
+  // Every stage ran at full cost whatever its mix, which on a desktop is
+  // invisible and on this part is most of the budget: a reverb nobody can hear
+  // was costing exactly as much as one they can. The tail is lost when the mix
+  // goes to zero and starts again from silence when it comes back, which is
+  // the price and is worth it.
+  const auto live = [](float mix, const ModRow* rows, int count, uint8_t dest) {
+    return mix > 0.0f || anyModActive(rows, count, dest);
+  };
+  glitch_live_ = live(model_.glitch.mix, model_.glitch.mod, kGlitchModRows, GDEST_MIX);
+  grain_live_ = live(model_.grain.mix, model_.grain.mod, kGrainModRows, GRDEST_MIX);
+  stage_live_[ENTRY_DIRT] = live(model_.dirt.mix, model_.dirt.mod, kDirtModRows, DIDEST_MIX);
+  stage_live_[ENTRY_FX] = live(model_.fx.mix, model_.fx.mod, kFxModRows, FDEST_MIX);
+  stage_live_[ENTRY_GLITCH] = glitch_live_ || grain_live_;
+  stage_live_[ENTRY_DELAY] = live(model_.delay.mix, model_.delay.mod, kDelayModRows, DDEST_MIX);
+  stage_live_[ENTRY_SPACE] = live(model_.space.mix, model_.space.mod, kSpaceModRows, SPDEST_MIX);
+#if PHX_NO_EFFECTS
+  for (int i = 0; i < kChainStages; ++i) stage_live_[i] = false;
+#endif
+  // Every voice joins both channels equally, so the pair stays one signal until
+  // something other than DIRT has touched it.
+  dirt_mono_in_ = true;
+  bool before_dirt = true;
+  for (int pos = 0; pos < kChainStages; ++pos) {
+    const uint8_t fx = chainAt(pos);
+    chain_[pos] = fx;
+    if (fx == ENTRY_DIRT) before_dirt = false;
+    else if (before_dirt && stage_live_[fx]) dirt_mono_in_ = false;
+  }
+}
+
+// The readouts. The panel redraws twenty-five times a second and a block is a
+// ninetieth of one, so once a block is as live as anyone can see.
+PHX_HOT void PhoenixEngine::publishBlock(size_t frames) {
+  const int n = static_cast<int>(frames);
+  for (int v = 0; v < 2; ++v) {
+    model_.osc[v].out = osc_[v].value();
+    model_.osc[v].phase = osc_[v].phase();
+    Chaos& c = model_.chaos[v];
+    for (int o = 0; o < 3; ++o) c.out[o] = chaos_[v].out(o);
+    if (c.mode == CHAOS_RUNGLER) c.rung_bits = chaos_[v].registerBits();
+  }
+  model_.comp.a = comp_a_;
+  model_.comp.b = comp_b_;
+  model_.comp.a_gt_b = comp_gt_;
+  // Nothing has crossed in two seconds: it really is stopped, say so.
+  if (edge_gap_ > static_cast<int>(sample_rate_ * 2.0f)) model_.comp_hz = 0.0f;
+
+  // Holds, so single-sample pulses are visible.
+  model_.clock.beat = clk_hold_ > 0;
+  for (int i = 0; i < kClockDividers; ++i) {
+    clk_div_hold_[i] = clk_div_hold_[i] > n ? clk_div_hold_[i] - n : 0;
+    model_.clock.div_out[i] = clk_div_hold_[i] > 0;
+  }
+  for (int i = 0; i < kDrumVoices; ++i) {
+    drum_hold_[i] = drum_hold_[i] > n ? drum_hold_[i] - n : 0;
+    model_.drum[i].live = drum_hold_[i] > 0;
+  }
+  if (clocked_) {
+    for (int v = 0; v < 2; ++v) {
+      // The readout stays normalised, so the bar shows the pattern's shape
+      // rather than pinning as soon as RANGE opens up.
+      const Seq& s = model_.seq[v];
+      model_.seq[v].out =
+          clamp1(noteToBus(s.notes()[seq_step_[v] & (kSeqSteps - 1)])) * 0.5f + 0.5f;
+    }
+  }
+  if (glitch_live_) {
+    model_.glitch.live_ms = looper_.glitchLengthMs();
+    model_.glitch.live = looper_.glitchArmed() && glitch_mix_ > 0.0f;
+  }
+}
+
+// The function generators. Only where the mode has them.
+PHX_HOT void PhoenixEngine::tickFuncs() {
+  for (int i = 0; i < kFuncGens; ++i) {
+    FuncState& f = model_.func[i];
+    // A level, not an edge. AR has to know the gate is still held, not only
+    // that it once started -- so the gate sources are held open for a window
+    // the same way IRON's is, since every one of them is an instant.
+    bool pulse = false;
+    if (f.gate_src != kGateNone) {
+      pulse = gateEdge(f.gate_src);
+      if (pulse) func_hold_[i] = gate_hold_samples_;
+      else if (func_hold_[i] > 0) --func_hold_[i];
+    } else {
+      func_hold_[i] = 0;
+    }
+    bool pass = func_hold_[i] > 0;
+    // See func_every_ in settleBlock for why a pulse does not always restart it.
+    if (f.mode == FUNC_CYCLE && f.gate_src != kGateNone) {
+      if (pulse) ++func_pulse_[i];
+      if (func_every_[i] > 1) pass = pass && (func_pulse_[i] % func_every_[i] == 0);
+    }
+    func_[i].setGate(pass);
+    func_[i].process(1);
+    f.out = func_[i].value();
+    f.gate = func_hold_[i] > 0;
+
+    func_trace_phase_[i] += func_trace_inc_[i];
+    while (func_trace_phase_[i] >= 1.0f) {
+      func_trace_phase_[i] -= 1.0f;
+      const uint16_t at = f.trace_pos;
+      f.trace[at] = f.out;
+      f.gate_trace[at] = f.gate ? 1 : 0;
+      f.trace_pos = static_cast<uint16_t>(at + 1 >= kFuncTraceSamples ? 0 : at + 1);
+    }
+  }
+}
+
+// What each sequencer is putting on the bus this sample.
+PHX_HOT void PhoenixEngine::tickSequencerCv() {
+  for (int v = 0; v < 2; ++v) {
+    const Seq& s = model_.seq[v];
+    const int8_t note = s.notes()[seq_step_[v] & (kSeqSteps - 1)];
+    // Bounded by RANGE itself — not by the bus rail, and not by a distant
+    // fixed ceiling. RANGE is precisely what this sequencer is allowed to
+    // swing, so it is the right limit: at the default 2 it is exactly the
+    // old ±1, and a wider setting widens it, which was the point.
+    //
+    // A far-away ceiling was wrong twice over. SEQ-1 and SEQ-2 modulate each
+    // other's CV, so with nothing near to stop it the pair compounds until
+    // it pins at the ceiling — which dragged the comparator's B input to
+    // -7.7, froze A>B on, and left the machine silent.
+    const float span = static_cast<float>(s.range) * (1.0f / kOctavesFullScale);
+    float target = note < 0 ? seq_cv_[v] : noteToBus(note) * span;
+    // Rows aimed at CV sum straight into the output, which is what makes an
+    // audio-rate oscillator on this bank a stepped waveshaper.
+    for (int i = 0; i < seq_count_[v]; ++i) {
+      target += seq_rows_[v][i].amount * bus_[seq_rows_[v][i].src];
+    }
+    float cv = seq_slew_[v] > 0.0f
+                   ? seq_cv_[v] + (target - seq_cv_[v]) * seq_slew_[v]
+                   : target;
+    if (cv > span) cv = span;
+    if (cv < -span) cv = -span;
+    seq_cv_[v] = cv;
+  }
+}
+
+// The Benjolin runs its PWM through a resonant filter swept by the rungler,
+// and that is where its voice comes from. Cutoff and resonance are both CV
+// destinations, so the bank decides which each row drives.
+PHX_HOT void PhoenixEngine::tickFilter(float* stage) {
+  const FilterState& f = model_.filter;
+  if (params_due_) {
+    float octaves = 0.0f;
+    float res_mod = 0.0f;
+    float field_mod = 0.0f;
+    for (int i = 0; i < kFilterModRows; ++i) {
+      const ModRow& m = f.mod[i];
+      if (!m.active()) continue;
+      if (m.mode == FDEST_RES) res_mod += m.amount * bus_[m.src];
+      else if (m.mode == FDEST_MODE) field_mod += m.amount * bus_[m.src];
+      else octaves += m.amount * bus_[m.src] * kFilterModOctaves;
+    }
+    // 20 Hz to about 8 kHz across the knob, then the modulation on top.
+    float base = 20.0f * fastExp2(f.freq * 8.6f);
+    filter_.setCutoff(base * fastExp2(octaves));
+    float res = f.res + res_mod;
+    filter_.setResonance(res < 0.0f ? 0.0f : (res > 1.0f ? 1.0f : res));
+    // The same dial as a position rather than a frequency. VOWEL travels
+    // through five vowels rather than tuning to a pitch, and the modulation
+    // has to reach it the same way it reaches the cutoff -- so the octaves
+    // are converted back into a fraction of the dial's travel.
+    filter_.setTune(f.freq + octaves * (1.0f / 8.6f));
+    // The one modulation that lands on a different kind of control
+    // depending on which filter is listening: a sweep on MORPH, and a step
+    // between four discrete things on the other six. Wrapped rather than
+    // clamped, so a slow ramp keeps cycling through the voices instead of
+    // parking on the last one.
+    if (f.type == FILT_TYPE_MORPH) {
+      filter_.setMorph(f.morph + field_mod);
+      filter_.setMode(f.mode);
+    } else {
+      int m = f.mode + static_cast<int>(field_mod * FILT_MODE_COUNT);
+      m %= FILT_MODE_COUNT;
+      if (m < 0) m += FILT_MODE_COUNT;
+      filter_.setMode(static_cast<uint8_t>(m));
+    }
+  }
+
+  float in = 0.0f;
+  switch (f.input) {
+    case FILT_IN_OSC1: in = osc_[0].value(); break;
+    case FILT_IN_OSC2: in = osc_[1].value(); break;
+    case FILT_IN_BOTH: in = (osc_[0].value() + osc_[1].value()) * 0.5f; break;
+    // Nothing patched in: with the resonance up the filter is the
+    // source, and FREQ plus the mod bank are playing it.
+    case FILT_IN_NONE: in = 0.0f; break;
+    default:           in = comp_out_; break;
+  }
+  stage[route_[PhoenixModel::INST_FILTER]] += filter_.process(in) * f.level * 0.5f;
+}
+
+PHX_HOT void PhoenixEngine::render(int16_t* out, size_t frames) {
+  applyParams();
+  settleBlock();
+
+  if (!model_.playing) {
+    for (size_t n = 0; n < frames * kChannels; ++n) out[n] = 0;
+    return;
+  }
+
   const float master = model_.master;
+  const uint8_t comp_shape = model_.comp.shape;
+  const float comp_offset = model_.comp.offset;
+  const float comp_drive = model_.comp.drive;
 
   for (size_t n = 0; n < frames; ++n) {
-    if (!running) {
-      out[n * kChannels] = 0;
-      out[n * kChannels + 1] = 0;
-      continue;
-    }
-
     // Effect coefficients recompute on one sample in kParamStride; see there.
     params_due_ = --param_countdown_ <= 0;
     if (params_due_) param_countdown_ = kParamStride;
@@ -640,7 +942,11 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
       chaos_countdown_ = kChaosStride;
       for (int i = 0; i < 2; ++i) {
         if (!model_.chaos[i].freeze) chaos_[i].process(kChaosStride);
-        for (int o = 0; o < 3; ++o) model_.chaos[i].out[o] = chaos_[i].out(o);
+        // The oscillators' idle rows, on the same slow step.
+        for (int k = 0; k < kOscModRows; ++k) {
+          if ((osc_ac_[i] >> k) & 1u) continue;
+          osc_[i].trackDc(k, bus_[model_.osc[i].mod[k].src], kDcStride);
+        }
       }
     }
 
@@ -648,110 +954,15 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
     measureGates();
 
 #if PHX_TEST_LEVEL != 2 && !PHX_NO_FUNC
-    // --- function generators -----------------------------------------------
     // Before the bus is published, because everything downstream reads them
     // from it this sample rather than the last one.
-    for (int i = 0; i < kFuncGens; ++i) {
-      const FuncState& f = model_.func[i];
-      func_[i].setShape(f.shape);
-      func_[i].setSlope(f.slope);
-      func_[i].setSmooth(f.smooth);
-      // Locked to the clock when it is a clock that starts it, free
-      // otherwise. A shape that is supposed to land with the music should be
-      // set in ratios rather than in hertz, and doing the division in your
-      // head is not a feature.
-      float func_hz = f.rate;
-      if (gateIsClock(f.gate_src) && modeHasClock(model_.machine_mode)) {
-        float sixteenth = clockHz(model_.clock.bpm);
-        float gate_hz = sixteenth / gateSixteenths(f.gate_src, model_.clock.div);
-        func_hz = gate_hz / clockRatioValue(f.ratio);
-      }
-      func_[i].setRate(func_hz);
-      func_[i].setMode(f.mode);
-      // A level, not an edge. AR has to know the gate is still held, not only
-      // that it once started -- so the gate sources are held open for a window
-      // the same way IRON's is, since every one of them is an instant.
-      if (f.gate_src != kGateNone) {
-        if (gateEdge(f.gate_src)) func_hold_[i] = gate_hold_samples_;
-        else if (func_hold_[i] > 0) --func_hold_[i];
-      } else {
-        func_hold_[i] = 0;
-      }
-      // In CYCLE the gate only restarts the shape -- but a shape asked to last
-      // three pulses cannot be restarted every pulse and still be three long.
-      // Measured before this: at x3 the generator never once reached its peak.
-      // So the restart lands on every ceil(ratio)th pulse, and the shape gets
-      // the length it was asked for. Below 1:1 it runs several times per pulse
-      // and every pulse realigns it, which is what you want there.
-      bool pass = func_hold_[i] > 0;
-      if (f.mode == FUNC_CYCLE && f.gate_src != kGateNone) {
-        int every = static_cast<int>(clockRatioValue(f.ratio) + 0.999f);
-        if (every < 1) every = 1;
-        if (func_hold_[i] == gate_hold_samples_) ++func_pulse_[i];   // the edge
-        pass = pass && (func_pulse_[i] % every == 0);
-      }
-      func_[i].setGate(pass);
-      func_[i].process(1);
-      model_.func[i].out = func_[i].value();
-      model_.func[i].gate = func_hold_[i] > 0;
-
-      // Capture on the audio clock, not the 25-fps screen clock. The phase is
-      // chosen so roughly four complete shapes fill the 288-pixel trace.
-      float trace_inc = func_hz * static_cast<float>(kFuncTraceSamples) /
-                        (4.0f * sample_rate_);
-      func_trace_phase_[i] += trace_inc;
-      while (func_trace_phase_[i] >= 1.0f) {
-        func_trace_phase_[i] -= 1.0f;
-        FuncState& live = model_.func[i];
-        const uint16_t at = live.trace_pos;
-        live.trace[at] = live.out;
-        live.gate_trace[at] = live.gate ? 1 : 0;
-        live.trace_pos = static_cast<uint16_t>((at + 1) % kFuncTraceSamples);
-      }
-    }
-
+    if (clocked_) tickFuncs();
 #endif
 
     publishBus();
 
 #if PHX_TEST_LEVEL != 2 && !PHX_NO_SEQ
-    // --- sequencer CV ------------------------------------------------------
-    for (int v = 0; v < 2; ++v) {
-      const Seq& s = model_.seq[v];
-      int8_t note = s.notes()[seq_step_[v] & (kSeqSteps - 1)];
-      float target = note < 0 ? seq_cv_[v]
-                              : noteToBus(note) *
-                                    (static_cast<float>(s.range) / kOctavesFullScale);
-      // Rows aimed at CV sum straight into the output, which is what makes an
-      // audio-rate oscillator on this bank a stepped waveshaper.
-      for (int i = 0; i < kSeqModRows; ++i) {
-        const ModRow& m = s.mod[i];
-        if (m.mode == DEST_CV && m.active()) target += m.amount * bus_[m.src];
-      }
-      float slew = seq_slew_[v];
-      if (slew > 0.001f) {
-        float k = 1.0f - std::exp(-1.0f / (slew * 0.25f * sample_rate_ + 1.0f));
-        seq_cv_[v] += (target - seq_cv_[v]) * k;
-      } else {
-        seq_cv_[v] = target;
-      }
-      // Bounded by RANGE itself — not by the bus rail, and not by a distant
-      // fixed ceiling. RANGE is precisely what this sequencer is allowed to
-      // swing, so it is the right limit: at the default 2 it is exactly the
-      // old ±1, and a wider setting widens it, which was the point.
-      //
-      // A far-away ceiling was wrong twice over. SEQ-1 and SEQ-2 modulate each
-      // other's CV, so with nothing near to stop it the pair compounds until
-      // it pins at the ceiling — which dragged the comparator's B input to
-      // -7.7, froze A>B on, and left the machine silent.
-      float span = static_cast<float>(s.range) / kOctavesFullScale;
-      if (seq_cv_[v] > span) seq_cv_[v] = span;
-      if (seq_cv_[v] < -span) seq_cv_[v] = -span;
-      // The readout stays normalised, so the bar shows the pattern's shape
-      // rather than pinning as soon as RANGE opens up.
-      model_.seq[v].out = clamp1(noteToBus(note)) * 0.5f + 0.5f;
-    }
-
+    if (clocked_) tickSequencerCv();
 #endif
 
     // --- oscillators -------------------------------------------------------
@@ -763,28 +974,18 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
     // joins late skips everything upstream — see FxEntry in model.h for why
     // it is an entry point and not a per-effect mask.
     float stage[ENTRY_COUNT] = {0.0f};
+    bool high[2];
     for (int v = 0; v < 2; ++v) {
-      const Osc& o = model_.osc[v];
-      ModInput mods[kOscModRows];
-      for (int i = 0; i < kOscModRows; ++i) {
-        mods[i].value = bus_[o.mod[i].src];
-        // A bypassed row keeps its amount for when it comes back, so the
-        // engine reads through active() rather than the amount alone.
-        mods[i].amount = o.mod[i].on ? o.mod[i].amount : 0.0f;
-        mods[i].mode = o.mod[i].mode;
-      }
-      float s = osc_[v].process(mods, kOscModRows);
-      model_.osc[v].out = s;
-      model_.osc[v].phase = osc_[v].phase();
-      if (!o.mute) stage[route(PhoenixModel::INST_OSC1 + v)] += s * o.level * 0.34f;
-    }
-
-    // Rising edge of each oscillator's square — the zero crossing, whatever
-    // wave is selected, so the trigger does not vanish when you change shape.
-    for (int v = 0; v < 2; ++v) {
-      bool high = osc_[v].value() > 0.0f;
-      osc_edge_[v] = high && !osc_prev_[v];
-      osc_prev_[v] = high;
+      ModInput* rows = osc_rows_[v];
+      const int count = osc_count_[v];
+      for (int i = 0; i < count; ++i) rows[i].value = bus_[osc_src_[v][i]];
+      const float s = osc_[v].process(rows, count);
+      stage[route_[PhoenixModel::INST_OSC1 + v]] += s * osc_gain_[v];
+      // Rising edge of each oscillator's square — the zero crossing, whatever
+      // wave is selected, so the trigger does not vanish when you change shape.
+      high[v] = s > 0.0f;
+      setEdge(static_cast<uint8_t>(GATE_OSC1 + v), high[v] && !osc_prev_[v]);
+      osc_prev_[v] = high[v];
     }
 
     // --- runglers ----------------------------------------------------------
@@ -794,64 +995,59 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
     // chaos stride.
     // Cleared every sample: a rungler that is frozen or in another mode has no
     // clock to offer, and a stale edge here would fire a drum forever.
-    rung_edge_[0] = false;
-    rung_edge_[1] = false;
+    edges_ &= ~((1u << GATE_RUNG_A) | (1u << GATE_RUNG_B));
     for (int r = 0; r < 2; ++r) {
-      Chaos& c = model_.chaos[r];
+      const Chaos& c = model_.chaos[r];
       if (c.mode != CHAOS_RUNGLER || c.freeze) continue;
       // Data is always the other oscillator's square. That is the benjolin
       // article and it is not a setting: the register's contents come from the
       // ratio between the two oscillators, which is why a groove you tune in
       // stays tuned in.
-      bool data_high = osc_[r == 0 ? 1 : 0].value() > 0.0f;
+      const bool data_high = high[r == 0 ? 1 : 0];
+      bool shifted;
       if (c.clk_src == GATE_OSC1 || c.clk_src == GATE_OSC2) {
         // The oscillator path takes a level rather than an edge, because x2
         // clocks on both edges of the square and a one-sample pulse has only
         // one. Everything else has to go through the edge path.
-        bool high = osc_[c.clk_src == GATE_OSC1 ? 0 : 1].value() > 0.0f;
-        rung_edge_[r] = chaos_[r].tickRungler(high, data_high);
+        shifted = chaos_[r].tickRungler(high[c.clk_src == GATE_OSC1 ? 0 : 1],
+                                        data_high);
       } else {
         // Its own edges would be a loop with nothing in it, so a rungler
         // cannot clock itself. gateEdge would return last sample's value here
         // and the register would free-run at the sample rate.
         uint8_t src = c.clk_src;
         if (src == (r == 0 ? GATE_RUNG_A : GATE_RUNG_B)) src = GATE_CMP_GT;
-        rung_edge_[r] = chaos_[r].tickRunglerEdge(gateEdge(src), data_high);
+        shifted = chaos_[r].tickRunglerEdge(gateEdge(src), data_high);
       }
-      for (int o = 0; o < 3; ++o) c.out[o] = chaos_[r].out(o);
-      c.rung_bits = chaos_[r].registerBits();
+      if (shifted) setEdge(static_cast<uint8_t>(GATE_RUNG_A + r), true);
     }
 
     // --- comparator: the only time base ------------------------------------
-    float offset = model_.comp.offset;
-    float drive_mod = 0.0f;
-    for (int i = 0; i < kCompModRows; ++i) {
-      const ModRow& m = model_.comp.mod[i];
-      // active(), not just a non-zero amount: SPACE bypasses a row while
-      // keeping its setting, and every other bank in the engine honours that.
-      // This one did not, so a switched-off row went on modulating — and in
-      // BENJOLIN mode, where its source is hidden, it did so invisibly.
-      if (!m.active()) continue;
-      if (m.mode == CDEST_DRIVE) drive_mod += m.amount * bus_[m.src];
-      else offset += m.amount * bus_[m.src];
+    float offset = comp_offset;
+    float drive = comp_drive;
+    for (int i = 0; i < comp_count_; ++i) {
+      const LiveRow& m = comp_rows_[i];
+      const float v = m.amount * bus_[m.src];
+      if (m.mode == CDEST_DRIVE) drive += v;
+      else offset += v;
     }
-    float a = osc_[0].value();
-    float b = osc_[1].value() + offset;
-    comp_gt_prev_ = comp_gt_;
-    comp_gt_ = a > b;
-    gt_edge_ = comp_gt_ && !comp_gt_prev_;
-    lt_edge_ = !comp_gt_ && comp_gt_prev_;
+    const float a = osc_[0].value();
+    const float b = osc_[1].value() + offset;
+    const bool gt = a > b;
+    const bool rose = gt && !comp_gt_;
+    setEdge(GATE_CMP_GT, rose);
+    setEdge(GATE_CMP_LT, !gt && comp_gt_);
+    comp_gt_ = gt;
     // The comparison above is untouched by the shaper below, on purpose: those
     // two edges are the whole machine's clock.
-    comp_out_ = shapeComp(a, b, model_.comp.shape,
-                          model_.comp.drive + drive_mod);
+    comp_out_ = shapeComp(a, b, comp_shape, drive);
     // The trace on the COMP page draws the threshold from these.
-    model_.comp.a = a;
-    model_.comp.b = b;
+    comp_a_ = a;
+    comp_b_ = b;
 
-    if (gt_edge_) {
+    if (rose) {
       if (edge_gap_ > 0) {
-        float hz = sample_rate_ / static_cast<float>(edge_gap_);
+        const float hz = sample_rate_ * fastRecip(static_cast<float>(edge_gap_));
         // Light smoothing, or the readout is unreadable once the comparator
         // starts flipping irregularly — which is most of the time.
         model_.comp_hz += (hz - model_.comp_hz) * 0.25f;
@@ -860,18 +1056,17 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
       ++model_.step_counter;
     }
     ++edge_gap_;
-    // Nothing has crossed in two seconds: it really is stopped, say so.
-    if (edge_gap_ > static_cast<int>(sample_rate_ * 2.0f)) model_.comp_hz = 0.0f;
 
     // Everything downstream hangs off those two edges -- and, in ADVANCED
     // mode, off the clock as well.
-    tickClock();
-    tickSequencers();
-    tickDrums();
-
-    if (!model_.comp.mute) {
-      stage[route(PhoenixModel::INST_COMP)] += comp_out_ * model_.comp.level * 0.22f;
+    if (clocked_) {
+      tickClock();
+      tickSequencers();
+      tickDrums();
+      if (clk_hold_ > 0) --clk_hold_;
     }
+
+    stage[route_[PhoenixModel::INST_COMP]] += comp_out_ * comp_gain_;
 
 #if PHX_TEST_LEVEL == 2
     // The basic Benjolin and nothing else: two oscillators cross-modulating
@@ -885,94 +1080,14 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
     }
 #endif
 
-#if !PHX_NO_FILTER
-    // --- filter ------------------------------------------------------------
-    // The Benjolin runs its PWM through a resonant filter swept by the
-    // rungler, and that is where its voice comes from. Cutoff and resonance
-    // are both CV destinations, so the bank decides which each row drives.
-    // Muted, or with the fader down: nothing outside this block reads the
-    // filter -- not a trace, not a bus source, only the mix at the end -- so
-    // there is nothing to compute. Same bargain the effect stages already
-    // take: the resonant tail is lost on the way in and starts again from the
-    // noise seed on the way out, which reaches full amplitude in 95 ms.
-    //
-    // Worth naming because the machine boots with this filter muted, so until
-    // now every phoenixomatic that had never been touched was paying in full
-    // for a filter nobody could hear.
-    if (!model_.filter.mute && model_.filter.level > 0.0f) {
-      const FilterState& f = model_.filter;
-      if (params_due_) {
-      float octaves = 0.0f;
-      float res_mod = 0.0f;
-      float field_mod = 0.0f;
-      for (int i = 0; i < kFilterModRows; ++i) {
-        const ModRow& m = f.mod[i];
-        if (!m.active()) continue;
-        if (m.mode == FDEST_RES) res_mod += m.amount * bus_[m.src];
-        else if (m.mode == FDEST_MODE) field_mod += m.amount * bus_[m.src];
-        else octaves += m.amount * bus_[m.src] * kFilterModOctaves;
-      }
-      // 20 Hz to about 8 kHz across the knob, then the modulation on top.
-      float base = 20.0f * fastExp2(f.freq * 8.6f);
-      filter_.setCutoff(base * fastExp2(octaves));
-      float res = f.res + res_mod;
-      filter_.setResonance(res < 0.0f ? 0.0f : (res > 1.0f ? 1.0f : res));
-      // The same dial as a position rather than a frequency. VOWEL travels
-      // through five vowels rather than tuning to a pitch, and the modulation
-      // has to reach it the same way it reaches the cutoff -- so the octaves
-      // are converted back into a fraction of the dial's travel.
-      filter_.setTune(f.freq + octaves / 8.6f);
-      // The one modulation that lands on a different kind of control
-      // depending on which filter is listening: a sweep on MORPH, and a step
-      // between four discrete things on the other six. Wrapped rather than
-      // clamped, so a slow ramp keeps cycling through the voices instead of
-      // parking on the last one.
-      if (f.type == FILT_TYPE_MORPH) {
-        filter_.setMorph(f.morph + field_mod);
-        filter_.setMode(f.mode);
-      } else {
-        int m = f.mode + static_cast<int>(field_mod * FILT_MODE_COUNT);
-        m %= FILT_MODE_COUNT;
-        if (m < 0) m += FILT_MODE_COUNT;
-        filter_.setMode(static_cast<uint8_t>(m));
-      }
-      }
+    if (filter_live_) tickFilter(stage);
 
-      float in = 0.0f;
-      switch (f.input) {
-        case FILT_IN_OSC1: in = osc_[0].value(); break;
-        case FILT_IN_OSC2: in = osc_[1].value(); break;
-        case FILT_IN_BOTH: in = (osc_[0].value() + osc_[1].value()) * 0.5f; break;
-        // Nothing patched in: with the resonance up the filter is the
-        // source, and FREQ plus the mod bank are playing it.
-        case FILT_IN_NONE: in = 0.0f; break;
-        default:           in = comp_out_; break;
+    if (clocked_) {
+      for (int i = 0; i < kDrumVoices; ++i) {
+        if (drum_gain_[i] <= 0.0f) continue;
+        stage[route_[PhoenixModel::INST_KIK + i]] +=
+            drum_[i].process() * drum_gain_[i];
       }
-      float out_f = filter_.process(in);
-      stage[route(PhoenixModel::INST_FILTER)] += out_f * f.level * 0.5f;
-    }
-
-#endif
-
-#if !PHX_NO_DRUMS
-    // --- drums --------------------------------------------------------------
-    for (int i = 0; i < kDrumVoices; ++i) {
-      if (model_.drum[i].mute) continue;
-      stage[route(PhoenixModel::INST_KIK + i)] +=
-          drum_[i].process() * model_.drum[i].level * 0.8f;
-    }
-#endif
-
-    // --- LED holds, so single-sample pulses are visible ---------------------
-    if (clk_hold_ > 0) --clk_hold_;
-    model_.clock.beat = clk_hold_ > 0;
-    for (int i = 0; i < kClockDividers; ++i) {
-      if (clk_div_hold_[i] > 0) --clk_div_hold_[i];
-      model_.clock.div_out[i] = clk_div_hold_[i] > 0;
-    }
-    for (int i = 0; i < kDrumVoices; ++i) {
-      if (drum_hold_[i] > 0) --drum_hold_[i];
-      model_.drum[i].live = drum_hold_[i] > 0;
     }
 
     // --- the effect chain ---------------------------------------------------
@@ -983,9 +1098,10 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
     float l = 0.0f, r = 0.0f;
     bool looper_written = false;
     for (int pos = 0; pos < kChainStages; ++pos) {
-      const uint8_t fx = chainAt(pos);
+      const uint8_t fx = chain_[pos];
       l += stage[fx];
       r += stage[fx];
+      if (!stage_live_[fx]) continue;
       switch (fx) {
         case ENTRY_FX:     stageFx(&l, &r); break;
         case ENTRY_GLITCH: stageLoop(&l, &r, &looper_written); break;
@@ -996,11 +1112,8 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
     }
 
     // Straight past every effect, joining only at the master.
-    float wet_l = l + stage[ENTRY_DRY];
-    float wet_r = r + stage[ENTRY_DRY];
-
-    wet_l *= master;
-    wet_r *= master;
+    const float wet_l = (l + stage[ENTRY_DRY]) * master;
+    const float wet_r = (r + stage[ENTRY_DRY]) * master;
 
     // The comparator is a square sitting on whatever offset it landed on, so
     // the sum carries DC. Block it or the speaker eats the headroom. One
@@ -1014,5 +1127,5 @@ void PhoenixEngine::render(int16_t* out, size_t frames) {
     out[n * kChannels + 1] = static_cast<int16_t>(clamp1(dc_block_yr_) * 32000.0f);
   }
 
-  model_.comp.a_gt_b = comp_gt_;
+  publishBlock(frames);
 }

@@ -72,6 +72,15 @@ class FuncGen {
   float sample_rate_ = 22050.0f;
   float rate_ = 1.0f;
   float shape_ = 0.5f, slope_ = 0.5f, smooth_ = 0.5f;
+
+  // What the four dials come to, worked out when one of them moves rather than
+  // on every sample: three divides, two powers and an exp, for numbers that
+  // change when somebody turns something.
+  void resolve();
+  bool dirty_ = true;
+  float up_ = 0.0f, down_ = 0.0f;   // level per sample, each way
+  float curve_ = 1.0f;              // the contour's exponent
+  float round_k_ = 1.0f;            // SMOOTH's one-pole, above the middle
   uint8_t mode_ = FUNC_AR;
 
   float level_ = 0.0f;       // the linear position, before any shaping

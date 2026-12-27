@@ -1,15 +1,16 @@
 #!/bin/zsh
 # Build and flash the Cardputer.
 #
-# This exists for one line: `-O2`.
+# This existed for one line: `-O2`.
 #
 # The esp32 core builds everything at -Os. For a UI that is the right choice
 # and for a per-sample DSP loop it is not: measured on the device, the same
 # firmware went from 146% of real time to 74% with no source change at all.
-# There is no way to ask for that from inside a sketch -- Arduino takes the
-# optimisation level from the core's platform.txt -- so it has to come from the
-# command line, and a command line nobody has written down is a command line
-# that gets forgotten. Hence this file.
+# `build_opt.h` beside the sketch now asks for it too: the core appends that
+# file to its own flags, so a build from the IDE gets -O2 as well and a
+# forgotten command line no longer costs half the machine. It holds nothing but
+# flags -- the compiler reads it as arguments, so it cannot hold a comment
+# saying so. What is left here is the port check and the build directory.
 #
 #   ./flash.sh                 build and upload the instrument
 #   ./flash.sh --build         build only

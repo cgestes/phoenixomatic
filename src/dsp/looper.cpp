@@ -2,6 +2,7 @@
 
 #include <cmath>
 
+#include "audio_config.h"
 #include "dsp_math.h"
 
 namespace {
@@ -33,9 +34,9 @@ void Looper::init(float sample_rate) {
 
 void Looper::reset() {
   buildWindow();
-  for (int i = 0; i < kLen; ++i) buf_[i] = 0.0f;
+  for (int i = 0; i < kLen; ++i) buf_[i] = 0;
 #if defined(PHX_LOOPER_STEREO)
-  for (int i = 0; i < kLen; ++i) buf_r_[i] = 0.0f;
+  for (int i = 0; i < kLen; ++i) buf_r_[i] = 0;
 #endif
   write_ = 0;
   glitch_read_ = 0.0f;
@@ -48,35 +49,35 @@ void Looper::reset() {
   grain_clock_ = 0.0f;
 }
 
-uint32_t Looper::rng() {
+PHX_HOT uint32_t Looper::rng() {
   rng_ ^= rng_ << 13;
   rng_ ^= rng_ >> 17;
   rng_ ^= rng_ << 5;
   return rng_;
 }
 
-void Looper::write(float l, float r) {
+PHX_HOT void Looper::write(float l, float r) {
 #if defined(PHX_LOOPER_STEREO)
-  buf_[write_] = l;
-  buf_r_[write_] = r;
+  buf_[write_] = Store::pack(l);
+  buf_r_[write_] = Store::pack(r);
 #else
-  buf_[write_] = (l + r) * 0.5f;
+  buf_[write_] = Store::pack((l + r) * 0.5f);
 #endif
   wrapInc(&write_, kLen);
 }
 
-void Looper::read(float pos, float* l, float* r) const {
+inline void Looper::read(float pos, float* l, float* r) const {
   // Wrapped and interpolated: both readers move their heads at rates other
   // than one sample per sample, so neither lands on an integer.
   while (pos < 0.0f) pos += static_cast<float>(kLen);
   while (pos >= static_cast<float>(kLen)) pos -= static_cast<float>(kLen);
   int i0 = static_cast<int>(pos);
+  const float frac = pos - static_cast<float>(i0);
   if (i0 >= kLen) i0 -= kLen;          // a wrap can round up onto the end
-  float frac = pos - std::floor(pos);
   int i1 = i0 + 1 >= kLen ? 0 : i0 + 1;
-  *l = buf_[i0] * (1.0f - frac) + buf_[i1] * frac;
+  *l = (buf_[i0] * (1.0f - frac) + buf_[i1] * frac) * Store::kOut;
 #if defined(PHX_LOOPER_STEREO)
-  *r = buf_r_[i0] * (1.0f - frac) + buf_r_[i1] * frac;
+  *r = (buf_r_[i0] * (1.0f - frac) + buf_r_[i1] * frac) * Store::kOut;
 #else
   *r = *l;
 #endif
@@ -84,7 +85,7 @@ void Looper::read(float pos, float* l, float* r) const {
 
 // --- GLITCH -----------------------------------------------------------------
 
-void Looper::setGlitchLength(float ms) {
+PHX_HOT void Looper::setGlitchLength(float ms) {
   float n = ms * 0.001f * sample_rate_;
   if (n < 32.0f) n = 32.0f;                      // shorter than this is a click
   if (n > kLen - 2) n = kLen - 2;
@@ -99,13 +100,13 @@ void Looper::setGlitchReverse(bool on) { glitch_reverse_ = on; }
 
 // The slice ends at the write head, so it is the audio that just played
 // rather than whatever happens next.
-void Looper::arm() {
+PHX_HOT void Looper::arm() {
   glitch_start_ = static_cast<float>(write_) - glitch_len_;
   glitch_read_ = glitch_reverse_ ? glitch_len_ : 0.0f;
   glitch_armed_ = true;
 }
 
-void Looper::glitch(bool gate_edge, bool take, float* left, float* right) {
+PHX_HOT void Looper::glitch(bool gate_edge, bool take, float* left, float* right) {
   // The gate marks the boundaries; CHANCE decides what happens at each one.
   // Both are needed, because a window that does *not* repeat is a real
   // outcome and there has to be something that ends the previous one.
@@ -193,8 +194,8 @@ void Looper::glitch(bool gate_edge, bool take, float* left, float* right) {
   if (edge > 64.0f) edge = 64.0f;
   float g = 1.0f;
   if (edge >= 1.0f) {
-    if (glitch_read_ < edge) g = glitch_read_ / edge;
-    else if (glitch_read_ > glitch_len_ - edge) g = (glitch_len_ - glitch_read_) / edge;
+    if (glitch_read_ < edge) g = glitch_read_ * fastRecip(edge);
+    else if (glitch_read_ > glitch_len_ - edge) g = (glitch_len_ - glitch_read_) * fastRecip(edge);
   }
   if (g < 0.0f) g = 0.0f;
   if (g > 1.0f) g = 1.0f;
@@ -205,25 +206,25 @@ void Looper::glitch(bool gate_edge, bool take, float* left, float* right) {
 
 // --- GRAIN ------------------------------------------------------------------
 
-void Looper::setGrainSize(float ms) {
+PHX_HOT void Looper::setGrainSize(float ms) {
   float n = ms * 0.001f * sample_rate_;
   if (n < 64.0f) n = 64.0f;
   if (n > static_cast<float>(kLen / 2)) n = static_cast<float>(kLen / 2);
   grain_len_ = n;
 }
 
-void Looper::setGrainDensity(float v) { grain_density_ = clamp01(v); }
-void Looper::setGrainSpread(float v) { grain_spread_ = clamp01(v); }
+PHX_HOT void Looper::setGrainDensity(float v) { grain_density_ = clamp01(v); }
+PHX_HOT void Looper::setGrainSpread(float v) { grain_spread_ = clamp01(v); }
 
-void Looper::setGrainPitch(float ratio) {
+PHX_HOT void Looper::setGrainPitch(float ratio) {
   grain_step_ = ratio < 0.05f ? 0.05f : (ratio > 4.0f ? 4.0f : ratio);
 }
 
-void Looper::grain(float* left, float* right) {
+PHX_HOT void Looper::grain(float* left, float* right) {
   // New grains are started on a clock whose rate follows DENSITY. At the top a
   // fresh one begins every eighth of a grain length, which is what makes it a
   // texture instead of a stutter.
-  float interval = grain_len_ / (0.5f + grain_density_ * 7.5f);
+  const float interval = grain_len_ * fastRecip(0.5f + grain_density_ * 7.5f);
   grain_clock_ += 1.0f;
   if (grain_clock_ >= interval) {
     grain_clock_ -= interval;
@@ -232,6 +233,7 @@ void Looper::grain(float* left, float* right) {
       Grain& g = grains_[i];
       g.on = true;
       g.len = grain_len_;
+      g.win_step = static_cast<float>(kWinPoints) * fastRecip(grain_len_);
       g.age = 0.0f;
       // Reaching back a random distance is what SPREAD means: at zero every
       // grain starts where the tape is now, so they all say the same thing.
@@ -242,9 +244,9 @@ void Looper::grain(float* left, float* right) {
       g.pan = ((rng() >> 8) * (1.0f / 16777216.0f) * 2.0f - 1.0f) * grain_spread_;
       // The two gains the pan implies, settled here rather than recomputed for
       // every sample of the grain's life.
-      float ang = (g.pan * 0.5f + 0.5f) * kHalfPi;
-      g.gain_l = std::cos(ang) * kSqrt2;
-      g.gain_r = std::sin(ang) * kSqrt2;
+      const float turn = (g.pan * 0.5f + 0.5f) * 0.25f;
+      g.gain_l = sinTurns(turn + 0.25f) * kSqrt2;
+      g.gain_r = sinTurns(turn) * kSqrt2;
       break;
     }
   }
@@ -259,12 +261,11 @@ void Looper::grain(float* left, float* right) {
     // the grain's age, so it cannot be hoisted the way the pan was -- but a
     // 256-point raised cosine read with interpolation is within a ten
     // thousandth of the real curve and costs an index and a multiply.
-    float u = g.age / g.len;
     float w;
-    if (u <= 0.0f || u >= 1.0f) {
+    const float x = g.age * g.win_step;
+    if (x <= 0.0f || x >= static_cast<float>(kWinPoints)) {
       w = 0.0f;
     } else {
-      float x = u * static_cast<float>(kWinPoints);
       int wi = static_cast<int>(x);
       float wf = x - static_cast<float>(wi);
       w = g_window[wi] + (g_window[wi + 1] - g_window[wi]) * wf;
@@ -293,7 +294,8 @@ void Looper::grain(float* left, float* right) {
   // extra 13% is a deliberate make-up, because GRAIN at full mix already sits
   // under the dry signal. Kept, so this is a comment fix and not a level
   // change: measured identical at peak 1.000, rms 0.323.
-  static const float norm = 1.13f / std::sqrt(static_cast<float>(kGrains));
+  static_assert(kGrains == 8, "norm below is 1.13 / sqrt(kGrains)");
+  constexpr float norm = 1.13f / 2.82842712f;
   *left = clamp1(l * norm);
   *right = clamp1(r * norm);
 }

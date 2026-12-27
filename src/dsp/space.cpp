@@ -2,6 +2,7 @@
 
 #include <cmath>
 
+#include "audio_config.h"
 #include "dsp_math.h"
 
 namespace {
@@ -63,11 +64,11 @@ constexpr float kCloudLoopDiff = 0.5f;
 // allowed to reach 1.2 hands the stage a signal that then clips against the
 // output clamp -- which is a hard clip, and the one kind of distortion nothing
 // here wants.
-float softLimit(float x) {
+inline float softLimit(float x) {
   float a = x < 0.0f ? -x : x;
   if (a <= 0.8f) return x;
   float over = a - 0.8f;
-  float y = 0.8f + over / (1.0f + over * 6.67f);
+  float y = 0.8f + over * fastRecip(1.0f + over * 6.67f);
   return x < 0.0f ? -y : y;
 }
 
@@ -97,7 +98,7 @@ constexpr int kCloudTotal =
     (atMaxRate(2179) + kModRoom) + (atMaxRate(2749) + kModRoom) +
     (atMaxRate(3673) + kModRoom);
 
-float scaled(int base, float scale) {
+inline float scaled(int base, float scale) {
   float v = static_cast<float>(base) * scale;
   return v < 2.0f ? 2.0f : v;
 }
@@ -134,6 +135,7 @@ void Space::init(float sample_rate) {
   mi_.init(sample_rate_);
 #endif
   layout();
+  size_mode_ = 0xFF;   // the lengths are for the old rate, whatever SIZE says
   setSize(size_);
   setDecay(decay_);
   setDamp(damp_);
@@ -146,9 +148,9 @@ void Space::setLfo(Lfo* l, float hz, float phase) {
   l->phase = phase;
 }
 
-float Space::lfoStep(Lfo* l) const {
+inline float Space::lfoStep(Lfo* l) {
   l->phase += l->inc;
-  l->phase -= std::floor(l->phase);
+  if (l->phase >= 1.0f) l->phase -= 1.0f;
   float t = 2.0f * l->phase - 1.0f;          // -1..1, sawtooth
   float tri = 1.0f - 2.0f * std::fabs(t);    // -1..1, triangle
   // Rounded off, so the rate of change of the delay has no step in it. A step
@@ -245,13 +247,31 @@ void Space::setMode(uint8_t mode) {
   reset();
 }
 
-void Space::setSize(float v) {
+Space::Tap Space::tapAt(float delay) {
+  Tap t;
+  t.back = static_cast<int>(delay);
+  t.frac = 0.0f;
+  const float over = delay - static_cast<float>(t.back);
+  if (over > 0.0f) {
+    ++t.back;
+    t.frac = 1.0f - over;
+  }
+  return t;
+}
+
+// The early-out is in RAM and the work behind it is not: a SIZE that is being
+// modulated pays for the trip to flash, and one that is not never makes it.
+PHX_HOT void Space::setSize(float v) {
   float nv = clamp01(v);
   // Twelve delays, fourteen output taps and a pow, recomputed every sample to
   // land on the number already there.
   if (nv == size_ && mode_ == size_mode_) return;
   size_ = nv;
   size_mode_ = mode_;
+  resize();
+}
+
+void Space::resize() {
   // IRON rings rather than reverberates, so its longest line is about 25 ms —
   // short enough that the comb resonance lands in the audible range and you
   // hear a pitch rather than a space.
@@ -280,6 +300,13 @@ void Space::setSize(float v) {
     cloud_in_len_[i] = scaled(kCloudIn[i], rscale);
   }
   for (int i = 0; i < 5; ++i) cloud_len_[i] = scaled(kCloudLoop[i], rscale * scale);
+  // Only the tank that is running: changing mode comes back through here.
+  if (mode_ == SPACE_CLOUD) {
+    for (int i = 0; i < 4; ++i) cloud_in_tap_[i] = tapAt(cloud_in_len_[i]);
+    for (int i = 0; i < 5; ++i) cloud_tap_[i] = tapAt(cloud_len_[i]);
+    cloud_near_ = tapAt(cloud_len_[4] * 0.17f);
+    cloud_far_ = tapAt(cloud_len_[4] * 0.63f);
+  }
   // The imported pair cannot scale their delay lengths -- those are template
   // parameters -- so SIZE reaches them as diffusion instead, which is the
   // nearest thing they expose to a sense of room.
@@ -290,13 +317,15 @@ void Space::setSize(float v) {
   mi_.setInputGain(1.0f);
 #endif
 
+  if (mode_ != SPACE_PLATE) return;
+  for (int i = 0; i < 4; ++i) {
+    plate_in_tap_[i] = tapAt(plate_in_len_[i]);
+    plate_a_tap_[i] = tapAt(plate_a_len_[i]);
+    plate_b_tap_[i] = tapAt(plate_b_len_[i]);
+  }
   // The output taps have to stay inside the elements they read from, which
   // shrank with SIZE. Clamped rather than scaled, so the near taps keep their
   // spacing in a small room instead of all collapsing onto the same instant.
-  const Line* srcL[7] = {&pb_[1], &pb_[1], &pb_[2], &pb_[3],
-                         &pa_[1], &pa_[2], &pa_[3]};
-  const Line* srcR[7] = {&pa_[1], &pa_[1], &pa_[2], &pa_[3],
-                         &pb_[1], &pb_[2], &pb_[3]};
   const float lenL[7] = {plate_b_len_[1], plate_b_len_[1], plate_b_len_[2],
                          plate_b_len_[3], plate_a_len_[1], plate_a_len_[2],
                          plate_a_len_[3]};
@@ -304,18 +333,16 @@ void Space::setSize(float v) {
                          plate_a_len_[3], plate_b_len_[1], plate_b_len_[2],
                          plate_b_len_[3]};
   for (int i = 0; i < 7; ++i) {
-    (void)srcL;
-    (void)srcR;
     float l = static_cast<float>(kTapL[i]) * pscale;
     float r = static_cast<float>(kTapR[i]) * pscale;
-    tap_l_[i] = l > lenL[i] - 2.0f ? lenL[i] - 2.0f : l;
-    tap_r_[i] = r > lenR[i] - 2.0f ? lenR[i] - 2.0f : r;
-    if (tap_l_[i] < 1.0f) tap_l_[i] = 1.0f;
-    if (tap_r_[i] < 1.0f) tap_r_[i] = 1.0f;
+    if (l > lenL[i] - 2.0f) l = lenL[i] - 2.0f;
+    if (r > lenR[i] - 2.0f) r = lenR[i] - 2.0f;
+    tap_l_[i] = tapAt(l < 1.0f ? 1.0f : l);
+    tap_r_[i] = tapAt(r < 1.0f ? 1.0f : r);
   }
 }
 
-void Space::setDecay(float v) {
+PHX_HOT void Space::setDecay(float v) {
   float nv = clamp01(v);
   if (nv == decay_) return;
   decay_ = nv;
@@ -335,7 +362,7 @@ void Space::setDecay(float v) {
 #endif
 }
 
-void Space::setDamp(float v) {
+PHX_HOT void Space::setDamp(float v) {
   float nv = clamp01(v);
   if (nv == damp_) return;
   damp_ = nv;
@@ -374,32 +401,48 @@ void Space::setDrive(float v) {
   drive_post_ = 1.0f / (1.0f + drive_ * 2.0f);
 }
 
-float Space::readLine(const Line& l, float delay) const {
+inline float Space::readLine(const Line& l, float delay) const {
   float p = static_cast<float>(l.w) - delay;
   while (p < 0.0f) p += static_cast<float>(l.len);
   int i0 = static_cast<int>(p);
+  const float fr = p - static_cast<float>(i0);
   if (i0 >= l.len) i0 -= l.len;
-  float fr = p - std::floor(p);
   int i1 = i0 + 1 >= l.len ? 0 : i0 + 1;
-  return tank_[l.off + i0] + (tank_[l.off + i1] - tank_[l.off + i0]) * fr;
+  const float* line = tank_ + l.off;
+  return line[i0] + (line[i1] - line[i0]) * fr;
 }
 
-void Space::writeLine(Line* l, float v) {
+inline float Space::readTap(const Line& l, const Tap& t) const {
+  int i0 = l.w - t.back;
+  if (i0 < 0) i0 += l.len;
+  int i1 = i0 + 1 >= l.len ? 0 : i0 + 1;
+  const float* line = tank_ + l.off;
+  return line[i0] + (line[i1] - line[i0]) * t.frac;
+}
+
+inline void Space::writeLine(Line* l, float v) {
   tank_[l->off + l->w] = v;
   if (++l->w >= l->len) l->w = 0;
 }
 
 // v = x - g*delayed, out = delayed + g*v. Unity magnitude at every frequency,
 // which is what lets a chain of these smear a transient without colouring it.
-float Space::allpass(Line* l, float x, float g, float delay) {
+inline float Space::allpass(Line* l, float x, float g, float delay) {
   float d = readLine(*l, delay);
   float v = x - g * d;
   writeLine(l, v);
   return d + g * v;
 }
 
-float Space::delayThrough(Line* l, float x, float delay) {
-  float y = readLine(*l, delay);
+inline float Space::allpass(Line* l, float x, float g, const Tap& t) {
+  float d = readTap(*l, t);
+  float v = x - g * d;
+  writeLine(l, v);
+  return d + g * v;
+}
+
+inline float Space::delayThrough(Line* l, float x, const Tap& t) {
+  float y = readTap(*l, t);
   writeLine(l, x);
   return y;
 }
@@ -407,17 +450,17 @@ float Space::delayThrough(Line* l, float x, float delay) {
 // The shifter's buffer, read a fractional number of samples behind the write
 // cursor. Interpolated: the read position moves by a fraction of a sample per
 // sample, and truncating it threw away that fraction as noise.
-float Space::readShift(float delay) const {
+inline float Space::readShift(float delay) const {
   float p = static_cast<float>(shift_write_) - delay;
   while (p < 0.0f) p += static_cast<float>(kShiftCapacity);
   int i0 = static_cast<int>(p);
+  const float fr = p - static_cast<float>(i0);
   if (i0 >= kShiftCapacity) i0 -= kShiftCapacity;
-  float fr = p - std::floor(p);
   int i1 = i0 + 1 >= kShiftCapacity ? 0 : i0 + 1;
   return shift_[i0] + (shift_[i1] - shift_[i0]) * fr;
 }
 
-void Space::process(float in, bool gate_open, float* left, float* right) {
+PHX_HOT void Space::process(float in, bool gate_open, float* left, float* right) {
   // The gate belongs to every tail, not to IRON's.
   //
   // It was IRON's because a gated reverb is IRON's whole idea, but the control
@@ -441,7 +484,7 @@ void Space::process(float in, bool gate_open, float* left, float* right) {
   *right *= gate_env_;
 }
 
-void Space::processFdn(float in, bool gate_open, float* left, float* right) {
+PHX_HOT void Space::processFdn(float in, bool gate_open, float* left, float* right) {
   (void)gate_open;   // the gate is applied for every mode, in process()
   // --- input diffusion ------------------------------------------------------
   // A chain of allpasses smears the transient before it reaches the network.
@@ -513,18 +556,17 @@ void Space::processFdn(float in, bool gate_open, float* left, float* right) {
     // at phase zero by construction, and that is exactly where this window
     // has its null.
     const float span = static_cast<float>(shift_span_ - 2);
+    const float per_span = fastRecip(static_cast<float>(shift_span_));
     for (int i = 0; i < kShimmerCount; ++i) {
       if (shimmer_mix_[i] <= 0.0f) continue;
-      shift_phase_[i] += (1.0f - shift_rate_[i]) /
-                         static_cast<float>(shift_span_);
-      shift_phase_[i] -= std::floor(shift_phase_[i]);
+      shift_phase_[i] = fract(shift_phase_[i] + (1.0f - shift_rate_[i]) * per_span);
 
       const float pa = shift_phase_[i];
       const float pb = pa >= 0.5f ? pa - 0.5f : pa + 0.5f;
       const float sa = readShift(pa * span);
       const float sb = readShift(pb * span);
       const float w = 1.0f - std::fabs(pa * 2.0f - 1.0f);
-      const float shifted = sa * std::sqrt(w) + sb * std::sqrt(1.0f - w);
+      const float shifted = sa * fastSqrt(w) + sb * fastSqrt(1.0f - w);
 
       // Each layer has its own filter memory: sharing it would cross-modulate
       // intervals before their independently controlled levels are applied.
@@ -553,7 +595,7 @@ void Space::processFdn(float in, bool gate_open, float* left, float* right) {
     // once. Below a combined unity send they add naturally; above it they are
     // normalized as a blend instead of turning six safe sends into one unsafe
     // feedback gain.
-    shimmer_in *= 0.8f / (shimmer_total > 1.0f ? shimmer_total : 1.0f);
+    shimmer_in *= shimmer_total > 1.0f ? 0.8f * fastRecip(shimmer_total) : 0.8f;
   }
 
   // Saturation inside the loop, not after it: this is what makes IRON's ring
@@ -580,7 +622,7 @@ void Space::processFdn(float in, bool gate_open, float* left, float* right) {
   *right = clamp1(r);
 }
 
-void Space::processPlate(float in, float* left, float* right) {
+PHX_HOT void Space::processPlate(float in, float* left, float* right) {
   // Dattorro's tank. The shape of it is the point: the signal is diffused four
   // times on the way in, then joins a loop that crosses over itself, so what
   // arrives at branch A is what left branch B. There are no parallel lines and
@@ -591,10 +633,10 @@ void Space::processPlate(float in, float* left, float* right) {
   plate_bw_ += (x - plate_bw_) * 0.75f;
   x = plate_bw_;
 
-  x = allpass(&pin_[0], x, kPlateInDiff1, plate_in_len_[0]);
-  x = allpass(&pin_[1], x, kPlateInDiff1, plate_in_len_[1]);
-  x = allpass(&pin_[2], x, kPlateInDiff2, plate_in_len_[2]);
-  x = allpass(&pin_[3], x, kPlateInDiff2, plate_in_len_[3]);
+  x = allpass(&pin_[0], x, kPlateInDiff1, plate_in_tap_[0]);
+  x = allpass(&pin_[1], x, kPlateInDiff1, plate_in_tap_[1]);
+  x = allpass(&pin_[2], x, kPlateInDiff2, plate_in_tap_[2]);
+  x = allpass(&pin_[3], x, kPlateInDiff2, plate_in_tap_[3]);
 
   const float decay = fb_gain_;
   const float damp = damp_coeff_;
@@ -608,43 +650,44 @@ void Space::processPlate(float in, float* left, float* right) {
     // ringing box: without it the tank has fixed modes and finds them.
     v = allpass(&pa_[0], v, -kPlateDecayDiff1,
                 plate_a_len_[0] + lfoStep(&pa_lfo_) * mod_room_ * 0.25f);
-    v = delayThrough(&pa_[1], v, plate_a_len_[1]);
+    v = delayThrough(&pa_[1], v, plate_a_tap_[1]);
     plate_damp_a_ += (v - plate_damp_a_) * (1.0f - damp);
     v = plate_damp_a_ * decay;
-    v = allpass(&pa_[2], v, kPlateDecayDiff2, plate_a_len_[2]);
-    v = delayThrough(&pa_[3], v, plate_a_len_[3]);
+    v = allpass(&pa_[2], v, kPlateDecayDiff2, plate_a_tap_[2]);
+    v = delayThrough(&pa_[3], v, plate_a_tap_[3]);
     plate_a_ = softLimit(v);
   }
   {
     float v = x + plate_a_ * decay;
     v = allpass(&pb_[0], v, -kPlateDecayDiff1,
                 plate_b_len_[0] + lfoStep(&pb_lfo_) * mod_room_ * 0.25f);
-    v = delayThrough(&pb_[1], v, plate_b_len_[1]);
+    v = delayThrough(&pb_[1], v, plate_b_tap_[1]);
     plate_damp_b_ += (v - plate_damp_b_) * (1.0f - damp);
     v = plate_damp_b_ * decay;
-    v = allpass(&pb_[2], v, kPlateDecayDiff2, plate_b_len_[2]);
-    v = delayThrough(&pb_[3], v, plate_b_len_[3]);
+    v = allpass(&pb_[2], v, kPlateDecayDiff2, plate_b_tap_[2]);
+    v = delayThrough(&pb_[3], v, plate_b_tap_[3]);
     plate_b_ = softLimit(v);
   }
 
-  const Line* srcL[7] = {&pb_[1], &pb_[1], &pb_[2], &pb_[3],
-                         &pa_[1], &pa_[2], &pa_[3]};
-  const Line* srcR[7] = {&pa_[1], &pa_[1], &pa_[2], &pa_[3],
-                         &pb_[1], &pb_[2], &pb_[3]};
   // Three of the seven come back inverted. They are reads from inside allpass
   // elements, whose stored signal is the *inside* of the allpass rather than
   // its output, and the sign is what stops the seven summing into a comb.
-  const float sign[7] = {1.0f, 1.0f, -1.0f, 1.0f, -1.0f, -1.0f, -1.0f};
-  float l = 0.0f, r = 0.0f;
-  for (int i = 0; i < 7; ++i) {
-    l += sign[i] * readLine(*srcL[i], tap_l_[i]);
-    r += sign[i] * readLine(*srcR[i], tap_r_[i]);
-  }
+  //
+  // Written out rather than looped over tables of lines and signs: the tables
+  // were built on the stack every sample.
+  const float l = readTap(pb_[1], tap_l_[0]) + readTap(pb_[1], tap_l_[1]) -
+                  readTap(pb_[2], tap_l_[2]) + readTap(pb_[3], tap_l_[3]) -
+                  readTap(pa_[1], tap_l_[4]) - readTap(pa_[2], tap_l_[5]) -
+                  readTap(pa_[3], tap_l_[6]);
+  const float r = readTap(pa_[1], tap_r_[0]) + readTap(pa_[1], tap_r_[1]) -
+                  readTap(pa_[2], tap_r_[2]) + readTap(pa_[3], tap_r_[3]) -
+                  readTap(pb_[1], tap_r_[4]) - readTap(pb_[2], tap_r_[5]) -
+                  readTap(pb_[3], tap_r_[6]);
   *left = clamp1(l * 0.35f);
   *right = clamp1(r * 0.35f);
 }
 
-void Space::processCloud(float in, float* left, float* right) {
+PHX_HOT void Space::processCloud(float in, float* left, float* right) {
   // One loop, diffused eight times in all. Where the plate has two branches
   // trading with each other, this has a single path that keeps going round,
   // and every element on it is an allpass except the last. What comes out has
@@ -652,20 +695,21 @@ void Space::processCloud(float in, float* left, float* right) {
   // instant, which is what you want under a chord and not at all what you want
   // under a drum.
   float x = in * 0.5f;
-  for (int i = 0; i < 4; ++i) {
-    float wob = i == 1 ? lfoStep(&c_lfo_a_) * mod_room_ * 0.17f : 0.0f;
-    x = allpass(&cin_[i], x, kCloudInDiff, cloud_in_len_[i] + wob);
-  }
+  x = allpass(&cin_[0], x, kCloudInDiff, cloud_in_tap_[0]);
+  x = allpass(&cin_[1], x, kCloudInDiff,
+              cloud_in_len_[1] + lfoStep(&c_lfo_a_) * mod_room_ * 0.17f);
+  x = allpass(&cin_[2], x, kCloudInDiff, cloud_in_tap_[2]);
+  x = allpass(&cin_[3], x, kCloudInDiff, cloud_in_tap_[3]);
 
   float v = x + cloud_damp_ * cloud_fb_;
   v = allpass(&cloop_[0], v, kCloudLoopDiff,
               cloud_len_[0] + lfoStep(&c_lfo_a_) * mod_room_ * 0.33f);
-  v = allpass(&cloop_[1], v, kCloudLoopDiff, cloud_len_[1]);
+  v = allpass(&cloop_[1], v, kCloudLoopDiff, cloud_tap_[1]);
   float mid = v;
   v = allpass(&cloop_[2], v, kCloudLoopDiff,
               cloud_len_[2] + lfoStep(&c_lfo_b_) * mod_room_ * 0.33f);
-  v = allpass(&cloop_[3], v, kCloudLoopDiff, cloud_len_[3]);
-  v = delayThrough(&cloop_[4], v, cloud_len_[4]);
+  v = allpass(&cloop_[3], v, kCloudLoopDiff, cloud_tap_[3]);
+  v = delayThrough(&cloop_[4], v, cloud_tap_[4]);
   cloud_damp_ += (v - cloud_damp_) * (1.0f - damp_coeff_);
   cloud_damp_ = softLimit(cloud_damp_);
 
@@ -674,8 +718,8 @@ void Space::processCloud(float in, float* left, float* right) {
   // measured 0.78 correlation between the sides, which is barely stereo at
   // all -- so each side also takes a tap from a different depth inside the
   // final delay.
-  float near_tap = readLine(cloop_[4], cloud_len_[4] * 0.17f);
-  float far_tap = readLine(cloop_[4], cloud_len_[4] * 0.63f);
+  float near_tap = readTap(cloop_[4], cloud_near_);
+  float far_tap = readTap(cloop_[4], cloud_far_);
   *left = clamp1((mid + near_tap) * 0.5f);
   *right = clamp1((far_tap + cloud_damp_) * 0.5f);
 }

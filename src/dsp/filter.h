@@ -86,6 +86,18 @@ class Filter {
   float ap1_ = 0.0f, ap2_ = 0.0f;
   float dc_x_ = 0.0f, dc_y_ = 0.0f;   // shared: COMB in its loop, SCREAM on its way out
 
+  // COMB's tuning, feedback and damping, and what they were worked out from.
+  // Two exps and a pow, which were 1658 cycles on every sample to land on the
+  // numbers already there.
+  float comb_len_ = 27.0f, comb_fb_ = 0.0f, comb_a_ = 1.0f;
+  float comb_seen_hz_ = -1.0f, comb_seen_res_ = -1.0f;
+  uint8_t comb_seen_mode_ = 0xFF;
+
+  float inv_rate_ = 1.0f / 22050.0f;
+  // SCREAM's output trim, which follows RES. Starts at what res_ starts at:
+  // setResonance returns early on a value it already has.
+  float scream_trim_ = 0.62f / (1.0f + 0.3f * 1.2f);
+  float ladder_div_ = 1.0f;     // one over the ladder's loop, solved
   float scream_last_ = 0.0f;    // SCREAM: the output, on its way to the cutoff
 
   uint8_t mode_ = FILT_LP;
@@ -94,6 +106,7 @@ class Filter {
   uint32_t rng_ = 0x9E3779B9u;  // the hiss that starts a self-oscillation
 
   void updateCoefficients();
+  void updateComb();
   void updateVowel();
   float processSvf(float in);      // SVF and MORPH
   float processLadder(float in);   // ACID and 1-BIT

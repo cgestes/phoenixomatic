@@ -54,12 +54,20 @@ class MultiDelay {
   float readAt(float samples_back) const;
 
   float sample_rate_ = 22050.0f;
-  float buf_[kMaxDelay] = {};
+  // The line is a tanh's output, so full scale is all it ever has to hold.
+  using Store = SampleStore<1>;
+  StoredSample buf_[kMaxDelay] = {};
   int write_ = 0;
 
   // No defaults worth writing: applyParams pushes every tap each block, so
   // anything here is unobservable — and the copy that was here had already
   // drifted from the one in PhoenixModel that actually ships.
+  // What each tap was last set to. applyParams sets all four every block, and
+  // a cos and a sin apiece is a lot to pay for the same answer.
+  float seen_ms_[kDelayTaps] = {-1.0f, -1.0f, -1.0f, -1.0f};
+  float seen_level_[kDelayTaps] = {};
+  float seen_pan_[kDelayTaps] = {};
+
   float base_[kDelayTaps] = {};        // tap time in samples, pre-scaled
   float level_[kDelayTaps] = {};
   float gain_l_[kDelayTaps] = {};      // equal-power pan, resolved in setTap
