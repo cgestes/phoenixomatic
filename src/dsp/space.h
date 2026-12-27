@@ -127,7 +127,7 @@ class Space {
   float delayThrough(Line* l, float x, const Tap& t);
 
   void layout();
-  void resize();
+  void resizeTank();
   void processFdn(float in, bool gate_open, float* left, float* right);
 #if !defined(PHX_EMBEDDED)
   MiReverb mi_;
@@ -140,7 +140,8 @@ class Space {
   uint8_t size_mode_ = 0xFF;   // which mode the lengths were built for
   float size_ = 0.5f, decay_ = 0.6f, damp_ = 0.5f, drive_ = 0.0f;
   float shimmer_mix_[kShimmerCount] = {};
-  float shift_rate_[kShimmerCount] = {};
+  float shimmer_gain_ = 0.0f;
+  float shift_step_[kShimmerCount] = {};
 
   float tank_[kTankMax] = {};
 
@@ -160,7 +161,7 @@ class Space {
   Line pin_[4];
   Line pa_[4];
   Line pb_[4];
-  float plate_in_len_[4] = {};
+  float plate_scale_ = 1.0f;
   float plate_a_len_[4] = {};
   float plate_b_len_[4] = {};
   // The unmodulated ones, ready to read.
@@ -174,7 +175,8 @@ class Space {
   // --- the cloud -------------------------------------------------------------
   Line cin_[4];
   Line cloop_[5];       // four allpasses and a delay, all in one loop
-  float cloud_in_len_[4] = {};
+  float cloud_scale_ = 1.0f;
+  float cloud_mod_len_ = 0.0f;
   float cloud_len_[5] = {};
   Tap cloud_in_tap_[4], cloud_tap_[5];
   Tap cloud_near_, cloud_far_;   // the two listening points in the last delay
@@ -193,6 +195,7 @@ class Space {
   int shift_short_ = kShiftShortBase;
   int shift_long_ = kShiftShortBase;
   int shift_span_ = kShiftShortBase;
+  void updateShiftSteps();
   float readShift(float delay) const;
   // One pole each side of the shifted copy, so what rejoins the loop cannot
   // walk out of the band it started in.

@@ -185,7 +185,27 @@ inline float fastLog2(float x) {
 
 // x to the k, for x above zero.
 inline float fastPow(float x, float k) { return fineExp2(k * fastLog2(x)); }
-inline float fastSqrt(float x) { return x <= 1e-30f ? 0.0f : fastPow(x, 0.5f); }
+
+// Square root of an equal-power crossfade weight, 0 <= x <= 1.
+// With six SHIMMER layers this runs twelve times per sample.
+inline float windowSqrt(float x) {
+#if defined(PHX_EMBEDDED)
+  // Seed 1/sqrt(x) from the float bits, then refine it with three Newton
+  // steps. At zero the seed and iterates stay finite and x*r is zero.
+  uint32_t bits;
+  __builtin_memcpy(&bits, &x, sizeof(bits));
+  bits = 0x5f375a86u - (bits >> 1);
+  float r;
+  __builtin_memcpy(&r, &bits, sizeof(r));
+  const float half = 0.5f * x;
+  r *= 1.5f - half * r * r;
+  r *= 1.5f - half * r * r;
+  r *= 1.5f - half * r * r;
+  return x * r;
+#else
+  return x <= 1e-30f ? 0.0f : fastPow(x, 0.5f);
+#endif
+}
 
 // tanh for the places where its shape was the library's and should stay so.
 // fastTanh above is a different curve on purpose; this one is the same curve

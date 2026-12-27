@@ -1,5 +1,7 @@
 #include "bench.h"
+#include "engine_patches.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -35,14 +37,7 @@ namespace {
 // The big units -- a reverb tank, a looper buffer, four delay lines, a whole
 // engine -- cannot all exist at once on the device.
 //
-// This board has no PSRAM: the engine is 272 KB and the internal heap is about
-// 330 KB, and the largest free block after the UI is 270 KB, so the firmware's
-// own engine already misses by under two kilobytes when anything else is
-// added. As statics these overflowed dram0_0_seg by 19808 bytes; allocated and
-// held they starved the engine.
-//
-// So one at a time: each heavy section takes its unit, measures it, and gives
-// it back. Peak use is one unit, not all of them.
+// Allocate one unit at a time to keep the peak within internal RAM.
 template <typename T>
 T* benchAlloc() {
 #if defined(ARDUINO)
@@ -117,7 +112,7 @@ struct Runner {
   void* ctx;
   BenchOptions opt;
   double overhead_ns = 0.0;
-  char line[160];
+  char line[160] = {};
 
   void emit(const char* s) { sink(ctx, s); }
 
@@ -162,14 +157,6 @@ struct Runner {
 #if defined(ARDUINO)
     vTaskDelay(1);
 #endif
-  }
-
-  // The engine rows render whole blocks, so they are hundreds of times slower
-  // per iteration than a single unit and need far fewer to be measured well.
-  // Left at the default, one repeat took long enough to trip the watchdog.
-  int engineBlocks() const {
-    int b = opt.samples / (8 * kBlockSize);
-    return b < 4 ? 4 : b;
   }
 
   void calibrate() {
@@ -277,22 +264,24 @@ void benchOsc(Runner& r) {
   osc.setBaseHz(220.0f);
   for (int w = 0; w < WAVE_COUNT; ++w) {
     osc.setWave(static_cast<uint8_t>(w));
-    r.run("osc", kWaveLabel[w], [](int) { return osc.process(nullptr, 0); });
+    r.run("osc", kWaveLabel[w], [](int) { return osc.process(nullptr, 0, nullptr); });
   }
   // With a full modulation bank, which is what the machine actually runs: the
   // difference between this and the bare figure is what a mod row costs.
   static ModInput mods[kOscModRows];
+  static float bus[kOscModRows];
   for (int i = 0; i < kOscModRows; ++i) {
-    mods[i].value = 0.3f;
+    bus[i] = 0.3f;
+    mods[i].src = static_cast<uint8_t>(i);
     mods[i].amount = 0.2f;
     mods[i].row = static_cast<uint8_t>(i);
     mods[i].mode = static_cast<uint8_t>(i % 8);
   }
   osc.setWave(WAVE_SIN);
   r.run("osc", "SIN+7mods",
-        [](int) { return osc.process(mods, kOscModRows); });
+        [](int) { return osc.process(mods, kOscModRows, bus); });
   // One row only, which is the boot patch.
-  r.run("osc", "SIN+1mod", [](int) { return osc.process(mods, 1); });
+  r.run("osc", "SIN+1mod", [](int) { return osc.process(mods, 1, bus); });
 }
 
 void benchChaos(Runner& r) {
@@ -429,6 +418,8 @@ void benchSpace(Runner& r) {
   for (int m = 0; m < SPACE_MODE_COUNT; ++m) {
     sp.init(static_cast<float>(kSampleRate));
     sp.setMode(static_cast<uint8_t>(m));
+    // Space starts with all sends at zero, even in SHIMMER.
+    if (m == SPACE_SHIMMER) sp.setShimmerMix(3, 0.5f);
     sp.setSize(0.5f);
     sp.setDecay(0.6f);
     sp.setDamp(0.4f);
@@ -456,11 +447,15 @@ void benchDrums(Runner& r) {
   }
 }
 
-// The whole engine, so the parts above can be checked against something. If
-// they sum to much less than this, the difference is the render loop's own
-// glue -- the modulation gathering, the stage array, the chain walk -- and
-// nothing else measures that.
-void benchEngine(Runner& r) {
+// One short best-case run can miss a drum hit or an overlapping grain.
+// Measure consecutive blocks and keep the high end of the distribution.
+void benchPatch(Runner& r, bench::Patch patch) {
+  char name[64];
+  std::snprintf(name, sizeof(name), "engine/%s", bench::kPatchNames[patch]);
+  const bool measure = r.wanted(name);
+  const bool glue = patch == bench::Boot &&
+                    (r.wanted("glue/") || std::strncmp(r.opt.filter, "glue/", 5) == 0);
+  if (!measure && !glue) return;
   g_model = benchAlloc<PhoenixModel>();
   if (benchNoRoom(r, "engine", "all", g_model)) return;
   PhoenixModel& model = *g_model;
@@ -475,35 +470,32 @@ void benchEngine(Runner& r) {
 #else
   g_engine = new PhoenixEngine(model, static_cast<float>(kSampleRate));
 #endif
-  model.playing = true;
+  bench::configure(model, patch);
   static int16_t buf[kBlockSize * kChannels];
-  r.run("engine", "boot patch",
-        [](int) { g_engine->render(buf, kBlockSize); return 1.0f; }, kBlockSize,
-        r.engineBlocks());
-
-  // Everything audible, which is what the machine sounds like when it is being
-  // played rather than when it has just been switched on.
-  model.comp.mute = false;
-  model.filter.mute = false;
-  r.run("engine", "comp+filter live",
-        [](int) { g_engine->render(buf, kBlockSize); return 1.0f; }, kBlockSize,
-        r.engineBlocks());
-
-  model.space.mix = 1.0f;
-  model.delay.mix = 1.0f;
-  model.fx.mix = 1.0f;
-  // Before the wet configuration changes what the glue has to do.
-  EngineGlueBench::run(r, *g_engine);
-
-  r.run("engine", "all stages wet",
-        [](int) { g_engine->render(buf, kBlockSize); return 1.0f; }, kBlockSize,
-        r.engineBlocks());
-#if defined(ARDUINO)
-  g_engine->~PhoenixEngine();
-  heap_caps_free(g_engine);
-#else
-  delete g_engine;
-#endif
+  for (int i = 0; i < 30; ++i) g_engine->render(buf, kBlockSize);
+  if (measure) {
+    constexpr int n = 256;
+    static float block_us[n];
+    double total = 0.0;
+    for (int i = 0; i < n; ++i) {
+      auto start = ticks();
+      g_engine->render(buf, kBlockSize);
+      auto end = ticks();
+      block_us[i] = ticksToNs(end - start) * 0.001;
+      total += block_us[i];
+      if ((i + 1) % 16 == 0) Runner::yieldToIdle();
+    }
+    std::sort(block_us, block_us + n);
+    constexpr double pct = 100.0 * kSampleRate / (1e6 * kBlockSize);
+    const double mean_ns = total * 1000.0 / (n * kBlockSize);
+    std::snprintf(r.line, sizeof(r.line),
+                  "%-28s %10.1f %10.0f %9.2f  p95 %.2f%%  max %.2f%%",
+                  name, mean_ns, mean_ns * 1e-9 * benchCpuHz(), total / n * pct,
+                  block_us[(95 * n - 1) / 100] * pct, block_us[n - 1] * pct);
+    r.emit(r.line);
+  }
+  if (glue) EngineGlueBench::run(r, *g_engine);
+  benchFree(g_engine);
   g_engine = nullptr;
   benchFree(g_model); g_model = nullptr;
 }
@@ -548,5 +540,9 @@ void benchRunAll(BenchSink sink, void* ctx, const BenchOptions& opt) {
   benchDelay(r);
   if (opt.heavy) benchSpace(r);
   benchDrums(r);
-  if (opt.heavy) benchEngine(r);
+  if (opt.heavy) {
+    for (int i = bench::Boot; i <= bench::OscDrums; ++i) {
+      benchPatch(r, static_cast<bench::Patch>(i));
+    }
+  }
 }

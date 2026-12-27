@@ -8,11 +8,11 @@
 
 #include <cstdint>
 
-// What the engine hands the oscillator each sample: the live value of the
-// source, and the row's own settings copied from the model.
+// The engine builds this list once per block. Read the source straight
+// from the live bus so even a full bank needs no per-sample copy.
 struct ModInput {
-  float value = 0.0f;   // -1..1, straight off the patch bus
   float amount = 0.0f;  // -1..1, the attenuverter
+  uint8_t src = 0;      // bus index
   uint8_t mode = 0;     // OscModType
   // Which row of the bank this is. The engine hands over only the rows that
   // are doing something, and the AC-coupled mode keeps a running mean per row.
@@ -32,7 +32,7 @@ class OscVoice {
   void reset();
 
   // `mods` is the live rows of the bank. Returns -1..1.
-  float process(const ModInput* mods, int count);
+  float process(const ModInput* mods, int count, const float* bus);
 
   // Keeps a row's running mean warm while the row is off or doing something
   // else, so switching it to AC does not thump. `k` is the pole for however

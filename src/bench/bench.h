@@ -30,8 +30,8 @@ struct BenchOptions {
   // Samples per measured run. Long enough to swamp the timer's resolution,
   // short enough that a reverb at 22050 does not take a minute on the device.
   int samples = 20000;
-  // Repeats; the best is reported, not the mean. A benchmark is a lower bound
-  // being estimated -- interruptions can only ever add.
+  // Unit tests report the best repeat. Whole-engine rows always measure
+  // 256 blocks after warmup and report mean, p95 and maximum load.
   int repeats = 3;
   // Skip the units that allocate large buffers. The device has them already;
   // this exists for a quick pass.

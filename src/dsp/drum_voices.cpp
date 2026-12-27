@@ -23,6 +23,7 @@ void DrumVoice::init(float sample_rate, uint8_t kind, uint32_t seed) {
   env_ = 0.0f;
   phase_ = 0.0f;
   lp_ = bp_ = 0.0f;
+  decay_ = -1.0f;  // A rate or voice change invalidates both coefficients.
   setParams(52, 68, 31, 44, 20);
 }
 
@@ -31,11 +32,35 @@ void DrumVoice::setParams(int tune, int decay, int p3, int p4, int p5) {
     return static_cast<float>(v < 0 ? 0 : (v > 100 ? 100 : v)) * 0.01f;
   };
   tune_ = norm(tune);
-  decay_ = norm(decay);
   p3_ = norm(p3);
-  kick_norm_ = fastRecip(fineTanh(1.0f + p3_ * 6.0f));
+  if (kind_ == DRUM_KICK) kick_norm_ = fastRecip(fineTanh(1.0f + p3_ * 6.0f));
   p4_ = norm(p4);
-  p5_ = norm(p5);
+
+  // An oscillator can clock all four drums at audio rate. Prepare the
+  // exponentials here and latch them on the next hit, leaving tails alone.
+  const float d = norm(decay);
+  const float fifth = norm(p5);
+  if (d == decay_ && fifth == p5_) return;
+  decay_ = d;
+  p5_ = fifth;
+  switch (kind_) {
+    case DRUM_KICK:
+      next_env_dec_ = decayCoeff(decay_, sample_rate_, 0.06f, 1.2f);
+      // Pitch envelope length is the CLICK knob; short is a click, long is a
+      // tom.
+      next_penv_dec_ = decayCoeff(p5_, sample_rate_, 0.002f, 0.09f);
+      break;
+    case DRUM_SNARE:
+      next_env_dec_ = decayCoeff(decay_, sample_rate_, 0.03f, 0.5f);
+      next_penv_dec_ = decayCoeff(0.1f, sample_rate_, 0.002f, 0.02f);
+      break;
+    case DRUM_HAT:
+      next_env_dec_ = decayCoeff(decay_, sample_rate_, 0.01f, 0.12f);
+      break;
+    default:  // open hat
+      next_env_dec_ = decayCoeff(decay_, sample_rate_, 0.08f, 0.9f);
+      break;
+  }
 }
 
 inline float DrumVoice::noise() {
@@ -45,30 +70,13 @@ inline float DrumVoice::noise() {
   return static_cast<float>(static_cast<int32_t>(rng_)) * (1.0f / 2147483648.0f);
 }
 
-void DrumVoice::trigger(float velocity) {
-  vel_ = velocity < 0.0f ? 0.0f : (velocity > 1.0f ? 1.0f : velocity);
+PHX_HOT void DrumVoice::trigger(float velocity) {
+  vel_ = clamp01(velocity);
   env_ = 1.0f;
   penv_ = 1.0f;
   phase_ = 0.0f;
-
-  switch (kind_) {
-    case DRUM_KICK:
-      env_dec_ = decayCoeff(decay_, sample_rate_, 0.06f, 1.2f);
-      // Pitch envelope length is the CLICK knob; short is a click, long is a
-      // tom.
-      penv_dec_ = decayCoeff(p5_, sample_rate_, 0.002f, 0.09f);
-      break;
-    case DRUM_SNARE:
-      env_dec_ = decayCoeff(decay_, sample_rate_, 0.03f, 0.5f);
-      penv_dec_ = decayCoeff(0.1f, sample_rate_, 0.002f, 0.02f);
-      break;
-    case DRUM_HAT:
-      env_dec_ = decayCoeff(decay_, sample_rate_, 0.01f, 0.12f);
-      break;
-    default:  // open hat
-      env_dec_ = decayCoeff(decay_, sample_rate_, 0.08f, 0.9f);
-      break;
-  }
+  env_dec_ = next_env_dec_;
+  penv_dec_ = next_penv_dec_;
 }
 
 PHX_HOT float DrumVoice::process() {

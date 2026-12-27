@@ -625,7 +625,7 @@ PHX_HOT void PhoenixEngine::settleBlock() {
       osc_rows_[v][n].amount = m.amount;
       osc_rows_[v][n].mode = m.mode;
       osc_rows_[v][n].row = static_cast<uint8_t>(i);
-      osc_src_[v][n] = m.src;
+      osc_rows_[v][n].src = m.src;
       if (m.mode == MOD_FM_AC) osc_ac_[v] |= static_cast<uint8_t>(1u << i);
       ++n;
     }
@@ -929,7 +929,7 @@ PHX_HOT void PhoenixEngine::render(int16_t* out, size_t frames) {
     // what says the rest is worth optimising rather than the part being too
     // small for the job.
     {
-      float v = osc_[0].process(nullptr, 0);
+      float v = osc_[0].process(nullptr, 0, bus_);
       int16_t s16 = static_cast<int16_t>(clamp1(v) * 12000.0f);
       out[n * kChannels] = s16;
       out[n * kChannels + 1] = s16;
@@ -976,10 +976,7 @@ PHX_HOT void PhoenixEngine::render(int16_t* out, size_t frames) {
     float stage[ENTRY_COUNT] = {0.0f};
     bool high[2];
     for (int v = 0; v < 2; ++v) {
-      ModInput* rows = osc_rows_[v];
-      const int count = osc_count_[v];
-      for (int i = 0; i < count; ++i) rows[i].value = bus_[osc_src_[v][i]];
-      const float s = osc_[v].process(rows, count);
+      const float s = osc_[v].process(osc_rows_[v], osc_count_[v], bus_);
       stage[route_[PhoenixModel::INST_OSC1 + v]] += s * osc_gain_[v];
       // Rising edge of each oscillator's square — the zero crossing, whatever
       // wave is selected, so the trigger does not vanish when you change shape.

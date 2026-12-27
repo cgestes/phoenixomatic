@@ -37,7 +37,6 @@ class Fx {
  private:
   static constexpr int kMaxDelay = atMaxRate(900);   // ~40 ms
   static constexpr int kStages = 6;       // phaser allpasses
-  static constexpr int kVoices = 3;       // ensemble
 
   float readDelay(float back) const;
 

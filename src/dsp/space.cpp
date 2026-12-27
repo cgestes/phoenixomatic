@@ -117,8 +117,7 @@ void Space::init(float sample_rate) {
   if (shift_short_ < 4) shift_short_ = 4;
   if (shift_short_ > kShiftCapacity) shift_short_ = kShiftCapacity;
   if (shift_long_ > kShiftCapacity) shift_long_ = kShiftCapacity;
-  shift_span_ = shim_algo_ == 1 ? shift_long_ : shift_short_;
-  for (int i = 0; i < kShimmerCount; ++i) shift_rate_[i] = shimmerRatio(i);
+  updateShiftSteps();
 
   // Every modulator gets its own rate, and none of them are related by a whole
   // number: two allpasses breathing in step is a chorus, not a reverb.
@@ -206,6 +205,16 @@ void Space::layout() {
   for (int i = 0; i < 4; ++i) take(&cin_[i], atRate(kCloudIn[i]) + room);
   for (int i = 0; i < 5; ++i) take(&cloop_[i], atRate(kCloudLoop[i]) + room);
   mod_room_ = static_cast<float>(room);
+
+  // The input diffusers depend on the sample rate alone. SIZE only
+  // changes the loop that follows them.
+  plate_scale_ = pscale;
+  cloud_scale_ = r;
+  for (int i = 0; i < 4; ++i) {
+    plate_in_tap_[i] = tapAt(scaled(kPlateIn[i], pscale));
+    cloud_in_tap_[i] = tapAt(scaled(kCloudIn[i], r));
+  }
+  cloud_mod_len_ = scaled(kCloudIn[1], r);
 }
 
 void Space::reset() {
@@ -247,7 +256,7 @@ void Space::setMode(uint8_t mode) {
   reset();
 }
 
-Space::Tap Space::tapAt(float delay) {
+PHX_HOT Space::Tap Space::tapAt(float delay) {
   Tap t;
   t.back = static_cast<int>(delay);
   t.frac = 0.0f;
@@ -259,19 +268,25 @@ Space::Tap Space::tapAt(float delay) {
   return t;
 }
 
-// The early-out is in RAM and the work behind it is not: a SIZE that is being
-// modulated pays for the trip to flash, and one that is not never makes it.
 PHX_HOT void Space::setSize(float v) {
   float nv = clamp01(v);
-  // Twelve delays, fourteen output taps and a pow, recomputed every sample to
-  // land on the number already there.
   if (nv == size_ && mode_ == size_mode_) return;
   size_ = nv;
   size_mode_ = mode_;
-  resize();
-}
 
-void Space::resize() {
+  // SIZE can be oscillator-modulated. Rebuild only the active network.
+  // setMode() comes back through here even if SIZE hasn't moved.
+  if (mode_ == SPACE_PLATE || mode_ == SPACE_CLOUD) {
+    resizeTank();
+    return;
+  }
+#if !defined(PHX_EMBEDDED)
+  if (mode_ == SPACE_MI_CLOUD || mode_ == SPACE_MI_RINGS) {
+    mi_.setDiffusion(size_);
+    mi_.setInputGain(1.0f);
+    return;
+  }
+#endif
   // IRON rings rather than reverberates, so its longest line is about 25 ms —
   // short enough that the comb resonance lands in the audible range and you
   // hear a pitch rather than a space.
@@ -285,41 +300,28 @@ void Space::resize() {
     if (n > cap) n = cap;
     fdn_delay_[i] = n;
   }
+}
 
+PHX_HOT void Space::resizeTank() {
   // The tanks are tuned by reading short of their full length. Dattorro's
   // numbers are a room of a particular size; a third of them is a small bright
   // box, all of them a hall. The input diffusers do not scale -- they are
   // smearing the attack, and that job does not get bigger with the room.
   float scale = 0.35f + 0.65f * size_;
-  const float pscale = sample_rate_ / kPlateBaseRate;
-  const float rscale = sample_rate_ / 22050.0f;
-  for (int i = 0; i < 4; ++i) {
-    plate_in_len_[i] = scaled(kPlateIn[i], pscale);
-    plate_a_len_[i] = scaled(kPlateA[i], pscale * scale);
-    plate_b_len_[i] = scaled(kPlateB[i], pscale * scale);
-    cloud_in_len_[i] = scaled(kCloudIn[i], rscale);
-  }
-  for (int i = 0; i < 5; ++i) cloud_len_[i] = scaled(kCloudLoop[i], rscale * scale);
-  // Only the tank that is running: changing mode comes back through here.
   if (mode_ == SPACE_CLOUD) {
-    for (int i = 0; i < 4; ++i) cloud_in_tap_[i] = tapAt(cloud_in_len_[i]);
-    for (int i = 0; i < 5; ++i) cloud_tap_[i] = tapAt(cloud_len_[i]);
+    for (int i = 0; i < 5; ++i) {
+      cloud_len_[i] = scaled(kCloudLoop[i], cloud_scale_ * scale);
+      cloud_tap_[i] = tapAt(cloud_len_[i]);
+    }
     cloud_near_ = tapAt(cloud_len_[4] * 0.17f);
     cloud_far_ = tapAt(cloud_len_[4] * 0.63f);
+    return;
   }
-  // The imported pair cannot scale their delay lengths -- those are template
-  // parameters -- so SIZE reaches them as diffusion instead, which is the
-  // nearest thing they expose to a sense of room.
-#if !defined(PHX_EMBEDDED)
-  mi_.setDiffusion(size_);
-#endif
-#if !defined(PHX_EMBEDDED)
-  mi_.setInputGain(1.0f);
-#endif
 
-  if (mode_ != SPACE_PLATE) return;
+  const float pscale = plate_scale_;
   for (int i = 0; i < 4; ++i) {
-    plate_in_tap_[i] = tapAt(plate_in_len_[i]);
+    plate_a_len_[i] = scaled(kPlateA[i], pscale * scale);
+    plate_b_len_[i] = scaled(kPlateB[i], pscale * scale);
     plate_a_tap_[i] = tapAt(plate_a_len_[i]);
     plate_b_tap_[i] = tapAt(plate_b_len_[i]);
   }
@@ -373,14 +375,31 @@ PHX_HOT void Space::setDamp(float v) {
 }
 void Space::setShimmerMix(int layer, float v) {
   if (layer < 0 || layer >= kShimmerCount) return;
-  shimmer_mix_[layer] = clamp01(v);
+  v = clamp01(v);
+  if (shimmer_mix_[layer] == v) return;
+  shimmer_mix_[layer] = v;
+
+  // Limit the combined send to the single-layer maximum. Recompute from
+  // the six faders on an edit so rounding never accumulates across edits.
+  float total = 0.0f;
+  for (float mix : shimmer_mix_) total += mix;
+  shimmer_gain_ = total > 1.0f ? 0.8f * fastRecip(total)
+                               : (total > 0.0f ? 0.8f : 0.0f);
+}
+
+void Space::updateShiftSteps() {
+  shift_span_ = shim_algo_ == 1 ? shift_long_ : shift_short_;
+  const float per_span = fastRecip(static_cast<float>(shift_span_));
+  for (int i = 0; i < kShimmerCount; ++i) {
+    shift_step_[i] = (1.0f - shimmerRatio(i)) * per_span;
+  }
 }
 
 void Space::setShimmerAlgo(uint8_t a) {
   uint8_t want = a == 1 ? 1 : 0;
   if (want == shim_algo_) return;
   shim_algo_ = want;
-  shift_span_ = shim_algo_ == 1 ? shift_long_ : shift_short_;
+  updateShiftSteps();
   // State contains a window's worth of the other grain length. Cleared, or
   // the swap arrives as a burst read from the wrong point in history.
   for (int i = 0; i < kShiftCapacity; ++i) shift_[i] = 0.0f;
@@ -452,11 +471,14 @@ inline float Space::delayThrough(Line* l, float x, const Tap& t) {
 // sample, and truncating it threw away that fraction as noise.
 inline float Space::readShift(float delay) const {
   float p = static_cast<float>(shift_write_) - delay;
-  while (p < 0.0f) p += static_cast<float>(kShiftCapacity);
+  // The ramp is at most shift_span_ - 2, so it only wraps once.
+  if (p < 0.0f) p += static_cast<float>(kShiftCapacity);
   int i0 = static_cast<int>(p);
   const float fr = p - static_cast<float>(i0);
-  if (i0 >= kShiftCapacity) i0 -= kShiftCapacity;
-  int i1 = i0 + 1 >= kShiftCapacity ? 0 : i0 + 1;
+  // Rounding can put p exactly on the end. On the Cardputer both
+  // wraps compile to bit masks because the capacity is a power of two.
+  i0 = static_cast<unsigned>(i0) % kShiftCapacity;
+  int i1 = static_cast<unsigned>(i0 + 1) % kShiftCapacity;
   return shift_[i0] + (shift_[i1] - shift_[i0]) * fr;
 }
 
@@ -538,9 +560,7 @@ PHX_HOT void Space::processFdn(float in, bool gate_open, float* left, float* rig
   for (int i = 0; i < kLines; ++i) t[i] -= sum;
 
   float shimmer_in = 0.0f;
-  float shimmer_total = 0.0f;
-  for (int i = 0; i < kShimmerCount; ++i) shimmer_total += shimmer_mix_[i];
-  if (mode_ == SPACE_SHIMMER && shimmer_total > 0.0f) {
+  if (mode_ == SPACE_SHIMMER && shimmer_gain_ > 0.0f) {
     float tail = (t[0] + t[1] + t[2] + t[3]) * 0.25f;
     shift_[shift_write_] = tail;
     wrapInc(&shift_write_, kShiftCapacity);
@@ -556,17 +576,19 @@ PHX_HOT void Space::processFdn(float in, bool gate_open, float* left, float* rig
     // at phase zero by construction, and that is exactly where this window
     // has its null.
     const float span = static_cast<float>(shift_span_ - 2);
-    const float per_span = fastRecip(static_cast<float>(shift_span_));
     for (int i = 0; i < kShimmerCount; ++i) {
       if (shimmer_mix_[i] <= 0.0f) continue;
-      shift_phase_[i] = fract(shift_phase_[i] + (1.0f - shift_rate_[i]) * per_span);
+      float phase = shift_phase_[i] + shift_step_[i];
+      if (phase < 0.0f) phase += 1.0f;
+      else if (phase >= 1.0f) phase -= 1.0f;
+      shift_phase_[i] = phase;
 
       const float pa = shift_phase_[i];
       const float pb = pa >= 0.5f ? pa - 0.5f : pa + 0.5f;
       const float sa = readShift(pa * span);
       const float sb = readShift(pb * span);
       const float w = 1.0f - std::fabs(pa * 2.0f - 1.0f);
-      const float shifted = sa * fastSqrt(w) + sb * fastSqrt(1.0f - w);
+      const float shifted = sa * windowSqrt(w) + sb * windowSqrt(1.0f - w);
 
       // Each layer has its own filter memory: sharing it would cross-modulate
       // intervals before their independently controlled levels are applied.
@@ -591,11 +613,7 @@ PHX_HOT void Space::processFdn(float in, bool gate_open, float* left, float* rig
     // own. Each pass moves it another interval along, and a few passes put it
     // outside the band and it is gone. The gain it contributes is therefore
     // transient by construction, and the limiter in the loop covers the rest.
-    // Preserve the old maximum loop contribution when several layers are at
-    // once. Below a combined unity send they add naturally; above it they are
-    // normalized as a blend instead of turning six safe sends into one unsafe
-    // feedback gain.
-    shimmer_in *= shimmer_total > 1.0f ? 0.8f * fastRecip(shimmer_total) : 0.8f;
+    shimmer_in *= shimmer_gain_;
   }
 
   // Saturation inside the loop, not after it: this is what makes IRON's ring
@@ -697,7 +715,7 @@ PHX_HOT void Space::processCloud(float in, float* left, float* right) {
   float x = in * 0.5f;
   x = allpass(&cin_[0], x, kCloudInDiff, cloud_in_tap_[0]);
   x = allpass(&cin_[1], x, kCloudInDiff,
-              cloud_in_len_[1] + lfoStep(&c_lfo_a_) * mod_room_ * 0.17f);
+              cloud_mod_len_ + lfoStep(&c_lfo_a_) * mod_room_ * 0.17f);
   x = allpass(&cin_[2], x, kCloudInDiff, cloud_in_tap_[2]);
   x = allpass(&cin_[3], x, kCloudInDiff, cloud_in_tap_[3]);
 

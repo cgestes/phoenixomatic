@@ -51,6 +51,7 @@ class MultiDelay {
   // A capacity, so it is sized for the fastest rate this build allows.
   static constexpr int kMaxDelay = kMaxSampleRate * kDelayMaxMs / 1000;
 
+  float scaledTime(float base) const;
   float readAt(float samples_back) const;
 
   float sample_rate_ = 22050.0f;
@@ -72,7 +73,8 @@ class MultiDelay {
   float level_[kDelayTaps] = {};
   float gain_l_[kDelayTaps] = {};      // equal-power pan, resolved in setTap
   float gain_r_[kDelayTaps] = {};
-  float max_base_ = 1.0f;              // longest tap: where feedback is read
+  float time_[kDelayTaps] = {1.0f, 1.0f, 1.0f, 1.0f};
+  int longest_ = 0;                    // feedback tap, even at zero level
   float feedback_ = 0.35f;
   float damp_coeff_ = 0.41f;   // resolved by dampCoeff(), not the raw dial
   float time_scale_ = 1.0f;

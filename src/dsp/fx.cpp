@@ -6,12 +6,7 @@
 #include "dsp_math.h"
 
 namespace {
-// ENSEMBLE's three voices: where each sits in the cycle and in the field. Hard
-// left, middle, hard right at equal power, which is what a cos and a sin per
-// voice per sample were working out from constants.
-constexpr float kVoicePhase[3] = {0.0f, 1.0f / 3.0f, 2.0f / 3.0f};
-constexpr float kVoiceL[3] = {1.0f, 0.70710678f, 0.0f};
-constexpr float kVoiceR[3] = {0.0f, 0.70710678f, 1.0f};
+constexpr float kCentreGain = 0.70710678f;
 }  // namespace
 
 void Fx::init(float sample_rate) {
@@ -94,25 +89,23 @@ PHX_HOT void Fx::process(float in, float* left, float* right) {
       // CHORUS and ENSEMBLE: long enough that you hear detuning instead of
       // cancellation, and no feedback — feedback here is what makes it a
       // flanger, which is the mode next door.
-      int voices = mode_ == FX_ENSEMBLE ? kVoices : 1;
-      float base = 0.012f * sample_rate_;
-      float span = depth_ * 0.008f * sample_rate_;
-      for (int v = 0; v < voices; ++v) {
-        // Evenly spaced around the cycle, so the voices never all sweep the
-        // same way at once — that spacing is the whole difference between
-        // ensemble and three chorus voices in unison.
-        float ph = phase_ + kVoicePhase[v];
-        if (ph >= 1.0f) ph -= 1.0f;
-        const float d = base + (sinTurns(ph) * 0.5f + 0.5f) * span;
-        const float s = readDelay(d);
-        // CHORUS is one voice, and it sits where the middle one does.
-        const int at = voices > 1 ? v : 1;
-        wet_l += s * kVoiceL[at];
-        wet_r += s * kVoiceR[at];
-      }
-      if (voices > 1) {
-        wet_l *= 0.7f;
-        wet_r *= 0.7f;
+      const float base = 0.012f * sample_rate_;
+      const float span = depth_ * 0.008f * sample_rate_;
+      const float first = readDelay(base + (lfo * 0.5f + 0.5f) * span);
+      if (mode_ == FX_ENSEMBLE) {
+        // The three taps are hard left, centre and hard right, a third
+        // of a turn apart. Only the centre tap feeds both channels.
+        float mid = phase_ + 1.0f / 3.0f;
+        float end = phase_ + 2.0f / 3.0f;
+        if (mid >= 1.0f) mid -= 1.0f;
+        if (end >= 1.0f) end -= 1.0f;
+        const float centre = readDelay(base + (sinTurns(mid) * 0.5f + 0.5f) * span)
+                             * kCentreGain;
+        const float last = readDelay(base + (sinTurns(end) * 0.5f + 0.5f) * span);
+        wet_l = (first + centre) * 0.7f;
+        wet_r = (centre + last) * 0.7f;
+      } else {
+        wet_l = wet_r = first * kCentreGain;
       }
       fb_ = 0.0f;
     }

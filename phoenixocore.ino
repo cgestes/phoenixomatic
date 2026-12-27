@@ -39,11 +39,19 @@ TaskHandle_t g_audio_task = nullptr;
 // and leaves nothing for a late render.
 constexpr int kAudioBuffers = 3;
 
-// What the audio task is managing, so the console can say whether the engine
-// is keeping up rather than leaving it to the ear.
-volatile int64_t g_render_us = 0;
-volatile uint32_t g_block_count = 0;
-volatile uint32_t g_wait_count = 0;
+// Keep the timing and count for a block in the same reporting interval.
+// The UI reads these on the other core. Only the counters need the lock.
+struct RenderStats {
+  int64_t total_us = 0;
+  uint32_t blocks = 0;
+  uint32_t peak_us = 0;
+  uint32_t over_budget = 0;
+  uint32_t retries = 0;
+};
+portMUX_TYPE g_stats_lock = portMUX_INITIALIZER_UNLOCKED;
+RenderStats g_stats;
+unsigned long g_stats_ms = 0;
+constexpr uint32_t kBlockBudgetUs = kBlockSize * 1000000ULL / kSampleRate;
 
 unsigned long g_last_ms = 0;
 
@@ -173,7 +181,8 @@ void audioTask(void*) {
     }
     int64_t t0 = esp_timer_get_time();
     g_engine->render(bufs[slot], kBlockSize);
-    g_render_us += esp_timer_get_time() - t0;
+    const uint32_t us = static_cast<uint32_t>(esp_timer_get_time() - t0);
+    uint32_t retries = 0;
 
     // playRaw counts samples, not frames, and the fourth argument is stereo.
     // Channel 0 explicitly, so blocks play in the order they were made rather
@@ -181,12 +190,19 @@ void audioTask(void*) {
     while (!M5Cardputer.Speaker.playRaw(bufs[slot], kBlockSize * kChannels,
                                         kSampleRate, kChannels == 2, 1, 0,
                                         false)) {
-      // Only when the queue is full, which is the one time waiting is right.
-      ++g_wait_count;
+      // playRaw can wait internally. Count only explicit retries here.
+      ++retries;
       vTaskDelay(1);
     }
     slot = (slot + 1) % kAudioBuffers;
-    ++g_block_count;
+
+    portENTER_CRITICAL(&g_stats_lock);
+    ++g_stats.blocks;
+    g_stats.total_us += us;
+    if (us > g_stats.peak_us) g_stats.peak_us = us;
+    if (us > kBlockBudgetUs) ++g_stats.over_budget;
+    g_stats.retries += retries;
+    portEXIT_CRITICAL(&g_stats_lock);
 
     // Always, not only when the queue is full.
     //
@@ -269,8 +285,7 @@ static void runBench() {
                 (unsigned)getCpuFrequencyMhz(), kSampleRate);
   BenchOptions opt;
   benchRunAll(benchLine, nullptr, opt);
-  // Only now, with the engine's memory given back: the UI is 8.5 KB of heap
-  // and 2 KB of headroom is all the engine ever had.
+  // The DSP bench has released its engine, so the UI gets a fresh heap.
   g_ui = new PhoenixDisplay(g_display, g_model);
   Serial.println("");
   Serial.println("# UI, full redraw. ms and cycles per frame, %% of a 40 ms frame");
@@ -298,11 +313,7 @@ void setup() {
   boot("display");
 
 #if PHX_BENCH
-  // Before the UI exists, not after. The engine is 272132 bytes and the
-  // largest free block once PhoenixDisplay is allocated is 270324 -- so the
-  // engine rows came back "no room" on the first device run, which is the
-  // whole point of printing that instead of a zero. runBench builds the UI
-  // itself, after the DSP table, for the redraw benchmarks.
+  // runBench builds the UI after the DSP table to keep peak memory down.
   runBench();
   while (true) delay(1000);
 #endif
@@ -311,8 +322,7 @@ void setup() {
   boot(g_ui ? "ui" : "ui FAILED");
 
 #if !PHX_BENCH
-  // Big enough that where it lives matters. PSRAM first when the build has
-  // it, because 272 KB out of an internal heap this size is most of it.
+  // The engine needs one contiguous allocation of about 185 KB.
   void* mem = heap_caps_malloc(sizeof(PhoenixEngine), MALLOC_CAP_SPIRAM);
   if (!mem) mem = heap_caps_malloc(sizeof(PhoenixEngine), MALLOC_CAP_INTERNAL);
   Serial.printf("[phx] engine wants %u bytes, got %p\n",
@@ -340,6 +350,7 @@ void setup() {
   }
   M5Cardputer.Speaker.begin();
   M5Cardputer.Speaker.setVolume(160);
+  g_stats_ms = millis();
   xTaskCreatePinnedToCore(audioTask, "phx_audio", 8192, nullptr, 2,
                           &g_audio_task, 0);
 #endif  // PHX_BENCH
@@ -351,25 +362,25 @@ void setup() {
 // a speed problem: how much of real time the render is taking. Over 100% and
 // no amount of buffering will help.
 static void reportLoad() {
-  static unsigned long last = 0;
-  unsigned long now = millis();
-  if (now - last < 1000) return;
-  last = now;
-  uint32_t blocks = g_block_count;
-  int64_t us = g_render_us;
-  g_block_count = 0;
-  g_render_us = 0;
-  uint32_t waits = g_wait_count;
-  g_wait_count = 0;
+  const unsigned long now = millis();
+  const unsigned long elapsed_ms = now - g_stats_ms;
+  if (elapsed_ms < 1000) return;
+  g_stats_ms = now;
+  portENTER_CRITICAL(&g_stats_lock);
+  const RenderStats stats = g_stats;
+  g_stats = {};
+  portEXIT_CRITICAL(&g_stats_lock);
   // A block is kBlockSize frames, so its real duration is that over the rate.
-  double made_s = static_cast<double>(blocks) * kBlockSize / kSampleRate;
-  double load = made_s > 0.0 ? (us / 1e6) / made_s * 100.0 : 0.0;
+  const double made_s = static_cast<double>(stats.blocks) * kBlockSize / kSampleRate;
+  const double load = made_s > 0.0 ? (stats.total_us / 1e6) / made_s * 100.0 : 0.0;
   // On the panel as well as the console: this device's USB console has been
   // unreliable, and a number you cannot read is not a measurement.
   g_model.cpu_load = static_cast<float>(load);
-  Serial.printf("[phx] %4u blocks/s (%.2fx real time)  render %5.1f%% of a core"
-                "  queue-full waits %4u  heap %6u\n",
-                (unsigned)blocks, made_s, load, (unsigned)waits,
+  Serial.printf("[phx] %.1f blocks/s (%.2fx real time)  render %5.1f%%"
+                "  peak %u us  over budget %u/%u  retries %u  heap %6u\n",
+                stats.blocks * 1000.0 / elapsed_ms, made_s * 1000.0 / elapsed_ms,
+                load, (unsigned)stats.peak_us, (unsigned)stats.over_budget,
+                (unsigned)stats.blocks, (unsigned)stats.retries,
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
   Serial.flush();
 }

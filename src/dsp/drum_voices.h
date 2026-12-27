@@ -32,6 +32,8 @@ class DrumVoice {
   float env_dec_ = 0.999f;
   float penv_ = 0.0f;      // pitch envelope, kick only
   float penv_dec_ = 0.99f;
+  float next_env_dec_ = 0.999f;
+  float next_penv_dec_ = 0.99f;
   float phase_ = 0.0f;
   float vel_ = 1.0f;
   // Two-pole state for the noise band in snare and hats.

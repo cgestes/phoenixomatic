@@ -24,27 +24,33 @@
 set -e
 
 FQBN=esp32:esp32:m5stack_cardputer
-PORT=${PHX_PORT:-$(/bin/ls /dev/cu.usbmodem* 2>/dev/null | head -1)}
-OUT=${PHX_BUILD_DIR:-build/cardputer}
+OUT=build/cardputer
 
 BUILD_ONLY=0
 DEFINES=()
 for a in "$@"; do
   case $a in
     --build) BUILD_ONLY=1 ;;
-    --bench) DEFINES+=(-DPHX_BENCH=1) ;;
+    --bench) DEFINES+=(-DPHX_BENCH=1); OUT=build/cardputer-bench ;;
     *) DEFINES+=($a) ;;
   esac
 done
 
+OUT=${PHX_BUILD_DIR:-$OUT}
+# zsh keeps a space inside a parameter expansion in the same argument.
+# Pass the option and its value as two arguments, even with several defines.
+OPTIONS=(--build-property "compiler.optimization_flags=-O2")
+if (( ${#DEFINES} )); then
+  OPTIONS+=(--build-property "compiler.cpp.extra_flags=${(j: :)DEFINES}")
+fi
+
 echo "==> building into $OUT"
-arduino-cli compile --fqbn "$FQBN" \
-  --build-property "compiler.optimization_flags=-O2" \
-  ${DEFINES:+--build-property "compiler.cpp.extra_flags=${DEFINES}"} \
-  --output-dir "$OUT"
+arduino-cli compile --fqbn "$FQBN" "${OPTIONS[@]}" --output-dir "$OUT"
 
 if (( BUILD_ONLY )); then exit 0; fi
 
+ports=(/dev/cu.usbmodem*(N))
+PORT=${PHX_PORT:-${ports[1]}}
 if [[ -z "$PORT" ]]; then
   echo "no /dev/cu.usbmodem* found -- set PHX_PORT" >&2
   exit 1

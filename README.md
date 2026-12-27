@@ -13,8 +13,9 @@ No install, no patch cables. Published from `main` on every push.
 
 > Status: **it makes sound.** The full engine is running — chaos cores, the rungler, two
 > oscillators with nine modulation types, a comparator time base, a resonant filter, sequencers,
-> fate and four drum voices, on desktop and web from the same C++. The Cardputer build compiles
-> but has never been flashed. See [docs/DESIGN.md](docs/DESIGN.md) for how it all fits together.
+> fate and four drum voices, on desktop and web from the same C++. The Cardputer build compiles.
+> The latest [Cardputer load estimates](bench_results/cardputer-load.md) still need a hardware run.
+> See [docs/DESIGN.md](docs/DESIGN.md) for how it all fits together.
 
 ## Building
 
@@ -46,9 +47,23 @@ make serve    # build, then serve web/ on :8080
 
 ### Cardputer ADV
 
-Open `phoenixomatic.ino` in the Arduino IDE with the M5Stack board support installed, select
-**M5Cardputer**, and flash. The sketch pulls in `src/` and `cardputer_display.cpp`;
-`platform_sdl/` is ignored by the Arduino build.
+With the ESP32 Arduino core and M5Cardputer library installed, open
+`phoenixocore.ino` and select **M5Cardputer**. The sketch uses `src/` and
+`cardputer_display.cpp`. The Arduino build ignores `platform_sdl/`.
+
+The command-line workflow uses zsh and `arduino-cli`.
+
+```sh
+./flash.sh --build           # build/cardputer/ (no upload)
+./flash.sh --build --bench   # build/cardputer-bench/ (no upload)
+./flash.sh                   # build and upload the instrument
+```
+
+The header shows render time as a percentage of the audio available in each block.
+At 22,050 Hz a 256-frame block gives the engine **11.61 ms**. A sustained 200%
+means it needs twice that time. The serial report also shows peak render time,
+over-budget blocks and the rate at which audio reaches the speaker queue.
+See [the benchmark notes](bench_results/cardputer-load.md) for a hardware check.
 
 ## Keys
 
@@ -75,7 +90,7 @@ Open `phoenixomatic.ino` in the Arduino IDE with the M5Stack board support insta
 ## Layout
 
 ```
-phoenixomatic.ino          Cardputer ADV entry point
+phoenixocore.ino           Cardputer ADV entry point
 display.h / .cpp           IGfx: fill, pixel, 6x8 cell blit, line
 fonts/                     5x7 ASCII + the custom block/LED/bar glyphs
 cardputer_display.*        M5Cardputer backend

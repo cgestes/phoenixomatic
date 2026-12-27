@@ -47,7 +47,7 @@ inline float OscVoice::shape(float p) const {
   }
 }
 
-PHX_HOT float OscVoice::process(const ModInput* mods, int count) {
+PHX_HOT float OscVoice::process(const ModInput* mods, int count, const float* bus) {
   float exp_octaves = 0.0f;  // exponential FM, in octaves
   float lin = 0.0f;          // linear FM, as a multiple of the base frequency
   float pm = 0.0f;           // phase offset, applied at read time
@@ -60,7 +60,7 @@ PHX_HOT float OscVoice::process(const ModInput* mods, int count) {
     if (m.amount == 0.0f) continue;
 
     float a = m.amount;
-    float v = m.value;
+    float v = bus[m.src];
 
     switch (m.mode) {
       case MOD_FM_EXP:

@@ -187,7 +187,6 @@ class PhoenixEngine {
     uint8_t mode;
   };
   ModInput osc_rows_[2][kOscModRows];   // only the rows doing something
-  uint8_t osc_src_[2][kOscModRows] = {};
   int osc_count_[2] = {0, 0};
   uint8_t osc_ac_[2] = {0, 0};          // rows keeping their own mean, as bits
   LiveRow comp_rows_[kCompModRows];
